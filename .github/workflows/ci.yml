@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - LICENSE
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - LICENSE
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (amd64)
+            os: windows-latest
+            goos: windows
+            goarch: amd64
+            output: dist/MonoKit-Console-windows-amd64.exe
+            ldflags: -H=windowsgui -s -w -X github.com/egoist/mygo.production=1 -X github.com/egoist/mygo.packageName=MonoKit-Console -X github.com/egoist/mygo.packageVersion=1.0.0 -X github.com/egoist/mygo.packageIdentifier=dev.cloudfl4re.monokit.console
+          - name: Linux (amd64)
+            os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            output: dist/MonoKit-Console-linux-amd64
+            ldflags: -s -w -X github.com/egoist/mygo.production=1 -X github.com/egoist/mygo.packageName=MonoKit-Console -X github.com/egoist/mygo.packageVersion=1.0.0 -X github.com/egoist/mygo.packageIdentifier=dev.cloudfl4re.monokit.console
+          - name: macOS (arm64)
+            os: macos-latest
+            goos: darwin
+            goarch: arm64
+            output: dist/MonoKit-Console-darwin-arm64
+            ldflags: -s -w -X github.com/egoist/mygo.production=1 -X github.com/egoist/mygo.packageName=MonoKit-Console -X github.com/egoist/mygo.packageVersion=1.0.0 -X github.com/egoist/mygo.packageIdentifier=dev.cloudfl4re.monokit.console
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Type-check and build frontend
+        working-directory: frontend
+        run: npm run build
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Run Go vet
+        run: go vet ./...
+
+      - name: Run Go tests
+        run: go test -v ./...
+
+      - name: Build binary
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags "${{ matrix.ldflags }}" -o "${{ matrix.output }}" .
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: MonoKit-Console-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: ${{ matrix.output }}
+          if-no-files-found: error
+          retention-days: 14
