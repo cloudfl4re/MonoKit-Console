@@ -34,6 +34,7 @@ type CuePatch struct {
 	FlowWidth        *float64 `json:"flowWidth,omitempty"`
 	FlowGap          *float64 `json:"flowGap,omitempty"`
 	FollowTarget     *string  `json:"followTarget,omitempty"`
+	StaggerTicks     *int     `json:"staggerTicks,omitempty"`
 }
 
 type ClipKeyframe struct {

@@ -159,6 +159,7 @@ export type CuePatchKey = keyof CuePatch
 export const KEYFRAME_HIT_TOLERANCE_MS = 40
 
 const KEYFRAME_ELEMENT_GROUPS: readonly { keys: readonly CuePatchKey[]; label: string }[] = [
+  { keys: ['staggerTicks'], label: '错峰延迟' },
   { keys: ['enabled'], label: '开关' },
   { keys: ['intensity'], label: '亮度' },
   { keys: ['laserSheet'], label: '激光模式' },
@@ -429,6 +430,15 @@ export function evaluateClipPatchAt(clip: TimelineClip, localMs: number): CuePat
   return cuePatchFromLightingState(state)
 }
 
+export function evaluateClipStaggerAt(clip: TimelineClip, localMs: number): number {
+  const base = Math.max(0, Math.min(40, Math.round(clip.staggerTicks ?? 0)))
+  const kfs = sortKeyframes(clip.keyframes)
+  if (kfs.length === 0) return base
+  const defEasing = clip.easing || 'easeInOut'
+  const val = evalChannel(base, kfs, localMs, defEasing, (p) => p.staggerTicks, interpInt)
+  return Math.max(0, Math.min(40, Math.round(val)))
+}
+
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t
 }
@@ -592,7 +602,7 @@ export function evaluateShowProjectAt(
 
     const localMs = timeMs - c.startMs
     const targets = c.targetIds && c.targetIds.length > 0 ? c.targetIds : tr?.targetIds ?? []
-    const staggerTicks = c.staggerTicks ?? 0
+    const staggerTicks = evaluateClipStaggerAt(c, localMs)
     const rawT = c.durationMs <= 0 ? 1 : Math.max(0, Math.min(1, localMs / c.durationMs))
     for (let idx = 0; idx < targets.length; idx++) {
       const id = targets[idx]

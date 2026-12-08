@@ -416,6 +416,19 @@ func applyClipAt(base protocol.LightingState, c TimelineClip, localMs int64, raw
 	return out
 }
 
+func evalClipStaggerTicks(c TimelineClip, localMs int64) int {
+	base := clampInt(c.StaggerTicks, 0, 40)
+	if len(c.Keyframes) == 0 {
+		return base
+	}
+	defaultEasing := c.Easing
+	if defaultEasing == "" {
+		defaultEasing = "easeInOut"
+	}
+	v := evalIntChannel(base, c.Keyframes, localMs, defaultEasing, func(p *CuePatch) *int { return p.StaggerTicks })
+	return clampInt(v, 0, 40)
+}
+
 func cloneState(s protocol.LightingState) protocol.LightingState {
 	return s
 }
@@ -827,6 +840,7 @@ func EvaluatePreparedAt(p *PreparedShow, tMs int64) (map[string]protocol.Lightin
 		if c.DurationMs > 0 {
 			rawT = clampFloat(float64(localMs)/float64(c.DurationMs), 0, 1)
 		}
+		staggerTicks := evalClipStaggerTicks(c, localMs)
 		for idx, id := range targets {
 			base, ok := desired[id]
 			if !ok {
@@ -834,16 +848,16 @@ func EvaluatePreparedAt(p *PreparedShow, tMs int64) (map[string]protocol.Lightin
 			}
 			next := applyClipAt(base, c, localMs, rawT)
 			kind := p.FixtureKinds[id]
-			if c.StaggerTicks > 0 {
+			if staggerTicks > 0 {
 				seq := idx
 				if p.FixtureSeqs != nil {
 					if s, ok := p.FixtureSeqs[id]; ok {
 						seq = s
 					}
 				}
-				next.Effect.DelayTicks = seq * c.StaggerTicks
+				next.Effect.DelayTicks = seq * staggerTicks
 				if kind != "" {
-					groupDelays[kind] = c.StaggerTicks
+					groupDelays[kind] = staggerTicks
 				}
 			} else {
 				next.Effect.DelayTicks = 0
@@ -1110,12 +1124,18 @@ func Compile(proj ShowProject) (*CompiledShow, error) {
 			if len(targets) == 0 {
 				targets = trackTargets[c.TrackID]
 			}
-			for _, id := range targets {
+			staggerTicks := evalClipStaggerTicks(c, tMs-c.StartMs)
+			for idx, id := range targets {
 				base, ok := desired[id]
 				if !ok {
 					base = initial[id]
 				}
 				next := applyClipAt(base, c, tMs-c.StartMs, rawT)
+				if staggerTicks > 0 {
+					next.Effect.DelayTicks = idx * staggerTicks
+				} else {
+					next.Effect.DelayTicks = 0
+				}
 				if kind := proj.FixtureKinds[id]; kind == "q7" || kind == "line" {
 					next.Effect.Movement = "STATIC"
 				}

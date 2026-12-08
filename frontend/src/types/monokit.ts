@@ -298,6 +298,7 @@ export interface CuePatch {
   flowWidth?: number
   flowGap?: number
   followTarget?: string
+  staggerTicks?: number
 }
 
 export type KeyframeEasing = 'linear' | 'easeIn' | 'easeOut' | 'easeInOut' | 'step'

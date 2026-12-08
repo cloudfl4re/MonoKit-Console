@@ -33,11 +33,6 @@ interface ShowStagingPanelProps {
   onDraftLabelChange: (s: string) => void
   onStartDragToTrack: (e: React.MouseEvent) => void
   onInsertAtPlayhead: () => void
-  keyframeEdit?: {
-    clipLabel: string
-    offsetMs: number
-    onExit: () => void
-  } | null
   editingClip?: {
     id: string
     label: string
@@ -69,7 +64,6 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
   onDraftLabelChange,
   onStartDragToTrack,
   onInsertAtPlayhead,
-  keyframeEdit,
   editingClip,
   elementKeyframes,
 }: ShowStagingPanelProps) {
@@ -198,25 +192,20 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
       : { background: draft.enabled === false ? '#2c303a' : hexColor }
 
   const renderKfBtn = (keys: readonly CuePatchKey[], label: string) => {
-    const enabled = !!elementKeyframes
-    const isActive = enabled && keys.some((k) => elementKeyframes.activeKeys.has(k))
-    const isAnimated = enabled && !isActive && keys.some((k) => elementKeyframes.animatedKeys.has(k))
-    const title = !enabled
-      ? '先选中切片'
-      : isActive
-        ? `移除「${label}」关键帧`
-        : `添加「${label}」关键帧`
+    if (!elementKeyframes) return null
+    const isActive = keys.some((k) => elementKeyframes.activeKeys.has(k))
+    const isAnimated = !isActive && keys.some((k) => elementKeyframes.animatedKeys.has(k))
+    const title = isActive ? `移除「${label}」关键帧` : `添加「${label}」关键帧`
     return (
       <button
         type="button"
         className={`mk-kf-prop-btn ${isActive ? 'is-active' : isAnimated ? 'is-animated' : ''}`}
-        disabled={!enabled}
         title={title}
         aria-label={title}
         aria-pressed={isActive}
         onClick={(e) => {
           e.stopPropagation()
-          elementKeyframes?.onToggleElementKeyframe(keys)
+          elementKeyframes.onToggleElementKeyframe(keys)
         }}
       >
         <Diamond size={10} strokeWidth={2} fill={isActive ? 'currentColor' : 'none'} />
@@ -443,21 +432,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
             style={{ flex: 1 }}
           />
           <span className="tabular mk-stagger-val">{draftStaggerTicks} tick</span>
+          {renderKfBtn(['staggerTicks'], COPY.console.groupDelay)}
         </div>
 
-        {keyframeEdit && (
-          <div className="mk-kf-banner">
-            <span className="mk-kf-dot" />
-            <span className="tabular" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              关键帧编辑 · {keyframeEdit.clipLabel} · +{keyframeEdit.offsetMs}ms
-            </span>
-            <button type="button" className="mk-btn sm" onClick={keyframeEdit.onExit}>
-              完成
-            </button>
-          </div>
-        )}
-
-        {!keyframeEdit && editingClip && (
+        {editingClip && (
           <div className="mk-clip-edit-banner">
             <span className="mk-clip-dot" />
             <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -495,20 +473,20 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                 <div className="mk-slider-row">
                   <div className="mk-slider-label">
                     <span>{COPY.console.intensity}</span>
-                    <div className="mk-slider-label-right">
-                      <span className="tabular">{Math.round((draft.intensity ?? 1) * 100)}%</span>
-                      {renderKfBtn(['intensity'], COPY.console.intensity)}
-                    </div>
+                    <span className="tabular">{Math.round((draft.intensity ?? 1) * 100)}%</span>
                   </div>
-                  <input
-                    className="mk-range"
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    value={draft.intensity ?? 1}
-                    onChange={(e) => onDraftChange({ intensity: Number(e.target.value) })}
-                  />
+                  <div className="mk-slider-track-row">
+                    <input
+                      className="mk-range"
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={draft.intensity ?? 1}
+                      onChange={(e) => onDraftChange({ intensity: Number(e.target.value) })}
+                    />
+                    {renderKfBtn(['intensity'], COPY.console.intensity)}
+                  </div>
                 </div>
               </div>
 
@@ -575,74 +553,74 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.hsvSpeed}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.hsvSpeed ?? 3).toFixed(1)}</span>
-                          {renderKfBtn(['hsvSpeed'], COPY.console.hsvSpeed)}
-                        </div>
+                        <span className="tabular">{(draft.hsvSpeed ?? 3).toFixed(1)}</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0}
-                        max={24}
-                        step={0.5}
-                        value={draft.hsvSpeed ?? 3}
-                        onChange={(e) => onDraftChange({ hsvSpeed: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={0}
+                          max={24}
+                          step={0.5}
+                          value={draft.hsvSpeed ?? 3}
+                          onChange={(e) => onDraftChange({ hsvSpeed: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['hsvSpeed'], COPY.console.hsvSpeed)}
+                      </div>
                     </div>
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.hsvPhase}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.phase ?? 0).toFixed(0)}°</span>
-                          {renderKfBtn(['phase'], COPY.console.hsvPhase)}
-                        </div>
+                        <span className="tabular">{(draft.phase ?? 0).toFixed(0)}°</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0}
-                        max={360}
-                        step={5}
-                        value={draft.phase ?? 0}
-                        onChange={(e) => onDraftChange({ phase: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={0}
+                          max={360}
+                          step={5}
+                          value={draft.phase ?? 0}
+                          onChange={(e) => onDraftChange({ phase: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['phase'], COPY.console.hsvPhase)}
+                      </div>
                     </div>
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.hsvSat}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.saturation ?? 1).toFixed(2)}</span>
-                          {renderKfBtn(['saturation'], COPY.console.hsvSat)}
-                        </div>
+                        <span className="tabular">{(draft.saturation ?? 1).toFixed(2)}</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.01}
-                        value={draft.saturation ?? 1}
-                        onChange={(e) => onDraftChange({ saturation: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={draft.saturation ?? 1}
+                          onChange={(e) => onDraftChange({ saturation: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['saturation'], COPY.console.hsvSat)}
+                      </div>
                     </div>
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.hsvVal}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.value ?? 1).toFixed(2)}</span>
-                          {renderKfBtn(['value'], COPY.console.hsvVal)}
-                        </div>
+                        <span className="tabular">{(draft.value ?? 1).toFixed(2)}</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.01}
-                        value={draft.value ?? 1}
-                        onChange={(e) => onDraftChange({ value: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={draft.value ?? 1}
+                          onChange={(e) => onDraftChange({ value: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['value'], COPY.console.hsvVal)}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -675,134 +653,134 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                   <div className="mk-slider-row">
                     <div className="mk-slider-label">
                       <span>{COPY.console.pan}</span>
-                      <div className="mk-slider-label-right">
-                        <span className="tabular">{(draft.pan ?? 0).toFixed(0)}°</span>
-                        {renderKfBtn(['pan'], COPY.console.pan)}
-                      </div>
+                      <span className="tabular">{(draft.pan ?? 0).toFixed(0)}°</span>
                     </div>
-                    <input
-                      className="mk-range"
-                      type="range"
-                      min={-180}
-                      max={180}
-                      step={1}
-                      value={draft.pan ?? 0}
-                      onChange={(e) => onDraftChange({ pan: Number(e.target.value) })}
-                    />
+                    <div className="mk-slider-track-row">
+                      <input
+                        className="mk-range"
+                        type="range"
+                        min={-180}
+                        max={180}
+                        step={1}
+                        value={draft.pan ?? 0}
+                        onChange={(e) => onDraftChange({ pan: Number(e.target.value) })}
+                      />
+                      {renderKfBtn(['pan'], COPY.console.pan)}
+                    </div>
                   </div>
                   <div className="mk-slider-row">
                     <div className="mk-slider-label">
                       <span>{COPY.console.tilt}</span>
-                      <div className="mk-slider-label-right">
-                        <span className="tabular">{(draft.tilt ?? 0).toFixed(0)}°</span>
-                        {renderKfBtn(['tilt'], COPY.console.tilt)}
-                      </div>
+                      <span className="tabular">{(draft.tilt ?? 0).toFixed(0)}°</span>
                     </div>
-                    <input
-                      className="mk-range"
-                      type="range"
-                      min={-90}
-                      max={90}
-                      step={1}
-                      value={draft.tilt ?? 0}
-                      onChange={(e) => onDraftChange({ tilt: Number(e.target.value) })}
-                    />
+                    <div className="mk-slider-track-row">
+                      <input
+                        className="mk-range"
+                        type="range"
+                        min={-90}
+                        max={90}
+                        step={1}
+                        value={draft.tilt ?? 0}
+                        onChange={(e) => onDraftChange({ tilt: Number(e.target.value) })}
+                      />
+                      {renderKfBtn(['tilt'], COPY.console.tilt)}
+                    </div>
                   </div>
                   {(draft.movement ?? 'STATIC') !== 'STATIC' && (
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.amplitude}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.amplitude ?? 35).toFixed(0)}°</span>
-                          {renderKfBtn(['amplitude'], COPY.console.amplitude)}
-                        </div>
+                        <span className="tabular">{(draft.amplitude ?? 35).toFixed(0)}°</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0}
-                        max={90}
-                        step={1}
-                        value={draft.amplitude ?? 35}
-                        onChange={(e) => onDraftChange({ amplitude: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={0}
+                          max={90}
+                          step={1}
+                          value={draft.amplitude ?? 35}
+                          onChange={(e) => onDraftChange({ amplitude: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['amplitude'], COPY.console.amplitude)}
+                      </div>
                     </div>
                   )}
                   {(draft.movement === 'SWING_YAW' || draft.movement === 'SWING_PITCH') && (
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.freq}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.freq ?? 0.15).toFixed(2)}</span>
-                          {renderKfBtn(['freq'], COPY.console.freq)}
-                        </div>
+                        <span className="tabular">{(draft.freq ?? 0.15).toFixed(2)}</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0.01}
-                        max={1}
-                        step={0.01}
-                        value={draft.freq ?? 0.15}
-                        onChange={(e) => onDraftChange({ freq: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={0.01}
+                          max={1}
+                          step={0.01}
+                          value={draft.freq ?? 0.15}
+                          onChange={(e) => onDraftChange({ freq: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['freq'], COPY.console.freq)}
+                      </div>
                     </div>
                   )}
                   {draft.movement === 'ROTATE' && (
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.rotateSpeed}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.rotateSpeed ?? 4).toFixed(1)}</span>
-                          {renderKfBtn(['rotateSpeed'], COPY.console.rotateSpeed)}
-                        </div>
+                        <span className="tabular">{(draft.rotateSpeed ?? 4).toFixed(1)}</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={-30}
-                        max={30}
-                        step={0.5}
-                        value={draft.rotateSpeed ?? 4}
-                        onChange={(e) => onDraftChange({ rotateSpeed: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={-30}
+                          max={30}
+                          step={0.5}
+                          value={draft.rotateSpeed ?? 4}
+                          onChange={(e) => onDraftChange({ rotateSpeed: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['rotateSpeed'], COPY.console.rotateSpeed)}
+                      </div>
                     </div>
                   )}
                   <div className="mk-slider-row">
                     <div className="mk-slider-label">
                       <span>{COPY.console.beamLength}</span>
-                      <div className="mk-slider-label-right">
-                        <span className="tabular">{(draft.length ?? 28).toFixed(0)} 格</span>
-                        {renderKfBtn(['length'], COPY.console.beamLength)}
-                      </div>
+                      <span className="tabular">{(draft.length ?? 28).toFixed(0)} 格</span>
                     </div>
-                    <input
-                      className="mk-range"
-                      type="range"
-                      min={1}
-                      max={64}
-                      step={1}
-                      value={draft.length ?? 28}
-                      onChange={(e) => onDraftChange({ length: Number(e.target.value) })}
-                    />
+                    <div className="mk-slider-track-row">
+                      <input
+                        className="mk-range"
+                        type="range"
+                        min={1}
+                        max={64}
+                        step={1}
+                        value={draft.length ?? 28}
+                        onChange={(e) => onDraftChange({ length: Number(e.target.value) })}
+                      />
+                      {renderKfBtn(['length'], COPY.console.beamLength)}
+                    </div>
                   </div>
                   <div className="mk-slider-row">
                     <div className="mk-slider-label">
                       <span>{COPY.console.beamAngle}</span>
-                      <div className="mk-slider-label-right">
-                        <span className="tabular">{(draft.angle ?? 16).toFixed(0)}°</span>
-                        {renderKfBtn(['angle'], COPY.console.beamAngle)}
-                      </div>
+                      <span className="tabular">{(draft.angle ?? 16).toFixed(0)}°</span>
                     </div>
-                    <input
-                      className="mk-range"
-                      type="range"
-                      min={1}
-                      max={60}
-                      step={1}
-                      value={draft.angle ?? 16}
-                      onChange={(e) => onDraftChange({ angle: Number(e.target.value) })}
-                    />
+                    <div className="mk-slider-track-row">
+                      <input
+                        className="mk-range"
+                        type="range"
+                        min={1}
+                        max={60}
+                        step={1}
+                        value={draft.angle ?? 16}
+                        onChange={(e) => onDraftChange({ angle: Number(e.target.value) })}
+                      />
+                      {renderKfBtn(['angle'], COPY.console.beamAngle)}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -835,74 +813,74 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.beamCount}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{draft.beamCount ?? 7}</span>
-                          {renderKfBtn(['beamCount'], COPY.console.beamCount)}
-                        </div>
+                        <span className="tabular">{draft.beamCount ?? 7}</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={1}
-                        max={32}
-                        step={1}
-                        value={draft.beamCount ?? 7}
-                        onChange={(e) => onDraftChange({ beamCount: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={1}
+                          max={32}
+                          step={1}
+                          value={draft.beamCount ?? 7}
+                          onChange={(e) => onDraftChange({ beamCount: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['beamCount'], COPY.console.beamCount)}
+                      </div>
                     </div>
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.fanAngle}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.fanAngle ?? 60).toFixed(0)}°</span>
-                          {renderKfBtn(['fanAngle'], COPY.console.fanAngle)}
-                        </div>
+                        <span className="tabular">{(draft.fanAngle ?? 60).toFixed(0)}°</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0}
-                        max={180}
-                        step={1}
-                        value={draft.fanAngle ?? 60}
-                        onChange={(e) => onDraftChange({ fanAngle: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={0}
+                          max={180}
+                          step={1}
+                          value={draft.fanAngle ?? 60}
+                          onChange={(e) => onDraftChange({ fanAngle: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['fanAngle'], COPY.console.fanAngle)}
+                      </div>
                     </div>
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.fanRoll}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.fanRoll ?? 0).toFixed(0)}°</span>
-                          {renderKfBtn(['fanRoll'], COPY.console.fanRoll)}
-                        </div>
+                        <span className="tabular">{(draft.fanRoll ?? 0).toFixed(0)}°</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={-180}
-                        max={180}
-                        step={1}
-                        value={draft.fanRoll ?? 0}
-                        onChange={(e) => onDraftChange({ fanRoll: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={-180}
+                          max={180}
+                          step={1}
+                          value={draft.fanRoll ?? 0}
+                          onChange={(e) => onDraftChange({ fanRoll: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['fanRoll'], COPY.console.fanRoll)}
+                      </div>
                     </div>
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.thickness}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.thickness ?? 0.0625).toFixed(3)}</span>
-                          {renderKfBtn(['thickness'], COPY.console.thickness)}
-                        </div>
+                        <span className="tabular">{(draft.thickness ?? 0.0625).toFixed(3)}</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0.01}
-                        max={0.5}
-                        step={0.005}
-                        value={draft.thickness ?? 0.0625}
-                        onChange={(e) => onDraftChange({ thickness: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={0.01}
+                          max={0.5}
+                          step={0.005}
+                          value={draft.thickness ?? 0.0625}
+                          onChange={(e) => onDraftChange({ thickness: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['thickness'], COPY.console.thickness)}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -974,20 +952,20 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                 <div className="mk-slider-row">
                   <div className="mk-slider-label">
                     <span>{COPY.console.breathePeriod}</span>
-                    <div className="mk-slider-label-right">
-                      <span className="tabular">{(draft.breathePeriod ?? 3).toFixed(1)} s</span>
-                      {renderKfBtn(['breathePeriod'], COPY.console.breathePeriod)}
-                    </div>
+                    <span className="tabular">{(draft.breathePeriod ?? 3).toFixed(1)} s</span>
                   </div>
-                  <input
-                    className="mk-range"
-                    type="range"
-                    min={0.5}
-                    max={15}
-                    step={0.5}
-                    value={draft.breathePeriod ?? 3}
-                    onChange={(e) => onDraftChange({ breathePeriod: Number(e.target.value) })}
-                  />
+                  <div className="mk-slider-track-row">
+                    <input
+                      className="mk-range"
+                      type="range"
+                      min={0.5}
+                      max={15}
+                      step={0.5}
+                      value={draft.breathePeriod ?? 3}
+                      onChange={(e) => onDraftChange({ breathePeriod: Number(e.target.value) })}
+                    />
+                    {renderKfBtn(['breathePeriod'], COPY.console.breathePeriod)}
+                  </div>
                 </div>
               )}
 
@@ -995,20 +973,20 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                 <div className="mk-slider-row">
                   <div className="mk-slider-label">
                     <span>{COPY.console.strobeTicks}</span>
-                    <div className="mk-slider-label-right">
-                      <span className="tabular">{draft.strobeTicks ?? 4} tick</span>
-                      {renderKfBtn(['strobeTicks'], COPY.console.strobeTicks)}
-                    </div>
+                    <span className="tabular">{draft.strobeTicks ?? 4} tick</span>
                   </div>
-                  <input
-                    className="mk-range"
-                    type="range"
-                    min={1}
-                    max={40}
-                    step={1}
-                    value={draft.strobeTicks ?? 4}
-                    onChange={(e) => onDraftChange({ strobeTicks: Number(e.target.value) })}
-                  />
+                  <div className="mk-slider-track-row">
+                    <input
+                      className="mk-range"
+                      type="range"
+                      min={1}
+                      max={40}
+                      step={1}
+                      value={draft.strobeTicks ?? 4}
+                      onChange={(e) => onDraftChange({ strobeTicks: Number(e.target.value) })}
+                    />
+                    {renderKfBtn(['strobeTicks'], COPY.console.strobeTicks)}
+                  </div>
                 </div>
               )}
 
@@ -1034,56 +1012,56 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.flowSpeed}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.flowSpeed ?? 6).toFixed(1)}</span>
-                          {renderKfBtn(['flowSpeed'], COPY.console.flowSpeed)}
-                        </div>
+                        <span className="tabular">{(draft.flowSpeed ?? 6).toFixed(1)}</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0.5}
-                        max={20}
-                        step={0.5}
-                        value={draft.flowSpeed ?? 6}
-                        onChange={(e) => onDraftChange({ flowSpeed: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={0.5}
+                          max={20}
+                          step={0.5}
+                          value={draft.flowSpeed ?? 6}
+                          onChange={(e) => onDraftChange({ flowSpeed: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['flowSpeed'], COPY.console.flowSpeed)}
+                      </div>
                     </div>
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.flowWidth}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.flowWidth ?? 3).toFixed(1)}</span>
-                          {renderKfBtn(['flowWidth'], COPY.console.flowWidth)}
-                        </div>
+                        <span className="tabular">{(draft.flowWidth ?? 3).toFixed(1)}</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={1}
-                        max={12}
-                        step={0.25}
-                        value={draft.flowWidth ?? 3}
-                        onChange={(e) => onDraftChange({ flowWidth: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={1}
+                          max={12}
+                          step={0.25}
+                          value={draft.flowWidth ?? 3}
+                          onChange={(e) => onDraftChange({ flowWidth: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['flowWidth'], COPY.console.flowWidth)}
+                      </div>
                     </div>
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.flowGap}</span>
-                        <div className="mk-slider-label-right">
-                          <span className="tabular">{(draft.flowGap ?? 2).toFixed(1)}</span>
-                          {renderKfBtn(['flowGap'], COPY.console.flowGap)}
-                        </div>
+                        <span className="tabular">{(draft.flowGap ?? 2).toFixed(1)}</span>
                       </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0.5}
-                        max={12}
-                        step={0.25}
-                        value={draft.flowGap ?? 2}
-                        onChange={(e) => onDraftChange({ flowGap: Number(e.target.value) })}
-                      />
+                      <div className="mk-slider-track-row">
+                        <input
+                          className="mk-range"
+                          type="range"
+                          min={0.5}
+                          max={12}
+                          step={0.25}
+                          value={draft.flowGap ?? 2}
+                          onChange={(e) => onDraftChange({ flowGap: Number(e.target.value) })}
+                        />
+                        {renderKfBtn(['flowGap'], COPY.console.flowGap)}
+                      </div>
                     </div>
                   </div>
                 </>

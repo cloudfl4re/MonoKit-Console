@@ -1025,14 +1025,26 @@ body,
 
 .mk-field-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(186px, 1fr));
+  column-gap: 16px;
+  row-gap: 10px;
 }
 
 .mk-slider-row {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.mk-slider-track-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mk-slider-track-row .mk-range {
+  flex: 1;
+  min-width: 0;
 }
 
 .mk-slider-label {
@@ -1201,28 +1213,6 @@ body,
   flex-direction: column;
   background: var(--bg-panel);
   min-height: 0;
-}
-
-.mk-kf-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  background: rgba(229, 154, 60, 0.14);
-  border-bottom: 1px solid rgba(229, 154, 60, 0.35);
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 500;
-  flex-shrink: 0;
-}
-
-.mk-kf-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 1px;
-  background: var(--accent);
-  transform: rotate(45deg);
-  flex-shrink: 0;
 }
 
 .mk-clip-edit-banner {

@@ -44,6 +44,7 @@ import {
   createDefaultDraftPatch,
   cuePatchFromLightingState,
   evaluateClipPatchAt,
+  evaluateClipStaggerAt,
   evaluateShowProjectAt,
   evaluateStagingDraft,
   isAutoSummaryLabel,
@@ -274,7 +275,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     makeDefaultProject(effectiveStageId, activeSceneName),
   )
   const [selectedClipIds, setSelectedClipIds] = useState<string[]>([])
-  const [kfEditClipId, setKfEditClipId] = useState<string>('')
   const [activeTrackId, setActiveTrackId] = useState<string>('trk-fix-1')
   const [playheadMs, setPlayheadMs] = useState<number>(() => playback?.timeMs ?? 0)
   const [peaks, setPeaks] = useState<number[]>([])
@@ -308,12 +308,12 @@ export const ShowWorkspace = memo(function ShowWorkspace({
 
   const [draftDurationMs, setDraftDurationMs] = useState(3000)
   const [draftStaggerTicks, setDraftStaggerTicks] = useState(0)
+  const draftStaggerTicksRef = useRef(draftStaggerTicks)
+  draftStaggerTicksRef.current = draftStaggerTicks
   const [draftLabel, setDraftLabel] = useState('')
   const draftLabelRef = useRef(draftLabel)
   draftLabelRef.current = draftLabel
   const loadedClipIdRef = useRef<string>('')
-  const kfEditClipIdRef = useRef(kfEditClipId)
-  kfEditClipIdRef.current = kfEditClipId
   const lastAutoSaveHistoryRef = useRef<{ clipId: string; at: number }>({ clipId: '', at: 0 })
   const autoSyncTimerRef = useRef<number | null>(null)
   const autoSaveTimerRef = useRef<number | null>(null)
@@ -558,12 +558,14 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   const loadClipIntoStaging = (clip: TimelineClip, sourceProj?: ShowProject) => {
     if (clip.kind !== 'patch') return
     let loadedPatch: CuePatch
+    let loadedStagger = clip.staggerTicks ?? 0
     if (clip.keyframes && clip.keyframes.length > 0) {
       const localMs = Math.max(
         0,
         Math.min(clip.durationMs, Math.round((playheadRef.current - clip.startMs) / 10) * 10),
       )
       loadedPatch = evaluateClipPatchAt(clip, localMs)
+      loadedStagger = evaluateClipStaggerAt(clip, localMs)
     } else if (clip.startPatch) {
       loadedPatch = cloneCuePatch(clip.startPatch)
     } else {
@@ -577,7 +579,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     draftRef.current = loadedPatch
     setDraft(loadedPatch)
     setDraftDurationMs(Math.max(10, clip.durationMs))
-    setDraftStaggerTicks(clip.staggerTicks ?? 0)
+    draftStaggerTicksRef.current = loadedStagger
+    setDraftStaggerTicks(loadedStagger)
     const autoLabel = summarizePatchLabel(loadedPatch, ids.length, targetsHaveMotion(ids))
     const nextDraftLabel =
       clip.label && clip.label !== autoLabel && !isAutoSummaryLabel(clip.label) ? clip.label : ''
@@ -611,7 +614,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       markers: prevEntry.markers,
     }
     setProject(nextProj)
-    setKfEditClipId('')
     const validIds = new Set(nextProj.clips.map((c) => c.id))
     const nextSel = selectedClipIdsRef.current.filter((id) => validIds.has(id))
     if (nextSel.length !== selectedClipIdsRef.current.length) {
@@ -646,7 +648,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       markers: nextEntry.markers,
     }
     setProject(nextProj)
-    setKfEditClipId('')
     const validIds = new Set(nextProj.clips.map((c) => c.id))
     const nextSel = selectedClipIdsRef.current.filter((id) => validIds.has(id))
     if (nextSel.length !== selectedClipIdsRef.current.length) {
@@ -2054,6 +2055,9 @@ export const ShowWorkspace = memo(function ShowWorkspace({
               const evaluated = evaluateClipPatchAt(updatedClip, dkf.lastOffsetMs)
               draftRef.current = evaluated
               setDraft(evaluated)
+              const evaluatedStagger = evaluateClipStaggerAt(updatedClip, dkf.lastOffsetMs)
+              draftStaggerTicksRef.current = evaluatedStagger
+              setDraftStaggerTicks(evaluatedStagger)
             }
           }
           seekToMs(dkf.clipStartMs + dkf.lastOffsetMs, true)
@@ -2189,25 +2193,11 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     loadClipIntoStaging(selectedClip)
   }, [selectedClip])
 
-  const kfEditClip = useMemo(
-    () => project.clips.find((c) => c.id === kfEditClipId && c.kind === 'patch') ?? null,
-    [project.clips, kfEditClipId],
-  )
-
-  useEffect(() => {
-    if (kfEditClipId && (!selectedClip || selectedClip.id !== kfEditClipId || selectedClip.kind !== 'patch')) {
-      setKfEditClipId('')
-    }
-  }, [kfEditClipId, selectedClip])
-
   useEffect(() => {
     const targetClip =
-      (kfEditClipId
-        ? projectRef.current.clips.find((c) => c.id === kfEditClipId && c.kind === 'patch')
-        : null) ??
-      (selectedClip && selectedClip.kind === 'patch' && (selectedClip.keyframes?.length ?? 0) > 0
+      selectedClip && selectedClip.kind === 'patch' && (selectedClip.keyframes?.length ?? 0) > 0
         ? selectedClip
-        : null)
+        : null
     if (!targetClip) return
     const localMs = Math.max(
       0,
@@ -2216,7 +2206,10 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     const evaluated = evaluateClipPatchAt(targetClip, localMs)
     draftRef.current = evaluated
     setDraft(evaluated)
-  }, [kfEditClipId, selectedClip?.id, playheadMs])
+    const evaluatedStagger = evaluateClipStaggerAt(targetClip, localMs)
+    draftStaggerTicksRef.current = evaluatedStagger
+    setDraftStaggerTicks(evaluatedStagger)
+  }, [selectedClip?.id, playheadMs])
 
   const timelineWidth = Math.max(760, Math.ceil((project.durationMs / 1000) * pxPerSec) + 240)
 
@@ -2368,7 +2361,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     projectRef.current = nextProj
     setProject(nextProj)
     setSelectedClipIds((prev) => prev.filter((id) => !drop.has(id)))
-    if (kfEditClipId && drop.has(kfEditClipId)) setKfEditClipId('')
     syncProjectLive(nextProj)
     if (blackoutSet.size > 0 && hasBridge()) {
       void ShowAPI.blackoutFixtures(Array.from(blackoutSet))
@@ -2890,10 +2882,10 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           }
         } else {
           const evaluated = evaluateClipPatchAt(c, clampedLocal)
-          const mergedSource = normalizePatchForTargets(
-            { ...evaluated, ...draftRef.current },
-            c.targetIds ?? [],
-          )
+          const mergedSource: CuePatch = {
+            ...normalizePatchForTargets({ ...evaluated, ...draftRef.current }, c.targetIds ?? []),
+            staggerTicks: draftStaggerTicksRef.current,
+          }
           const partial = pickPatchKeys(mergedSource, keys)
           if (idx >= 0) {
             existing[idx] = {
@@ -2920,6 +2912,9 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       const evaluated = evaluateClipPatchAt(updatedClip, clampedLocal)
       draftRef.current = evaluated
       setDraft(evaluated)
+      const evaluatedStagger = evaluateClipStaggerAt(updatedClip, clampedLocal)
+      draftStaggerTicksRef.current = evaluatedStagger
+      setDraftStaggerTicks(evaluatedStagger)
     }
     if (!playback?.playing) setPreviewMode('timeline')
     syncProjectLive(nextProj)
@@ -2951,6 +2946,9 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       const evaluated = evaluateClipPatchAt(updatedClip, clampedLocal)
       draftRef.current = evaluated
       setDraft(evaluated)
+      const evaluatedStagger = evaluateClipStaggerAt(updatedClip, clampedLocal)
+      draftStaggerTicksRef.current = evaluatedStagger
+      setDraftStaggerTicks(evaluatedStagger)
       syncProjectLive(nextProj)
       scheduleAutoSaveProject(nextProj)
       return
@@ -2958,8 +2956,10 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     if (playheadRef.current < clip.startMs || playheadRef.current > clip.startMs + clip.durationMs) {
       seekToMs(clip.startMs + clampedLocal, true)
     }
-    const basePatch =
-      kfEditClipId === clip.id ? draftRef.current : evaluateClipPatchAt(clip, clampedLocal)
+    const basePatch: CuePatch = {
+      ...evaluateClipPatchAt(clip, clampedLocal),
+      staggerTicks: evaluateClipStaggerAt(clip, clampedLocal),
+    }
     upsertClipKeyframe(clip.id, clampedLocal, basePatch)
   }
 
@@ -2990,26 +2990,25 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     }
   }
 
-  const handleToggleKfEdit = (clip: TimelineClip) => {
-    if (kfEditClipId === clip.id) {
-      setKfEditClipId('')
+  const handleStaggerTicksChange = (rawTicks: number) => {
+    const nextTicks = Math.max(0, Math.min(40, Math.round(rawTicks) || 0))
+    draftStaggerTicksRef.current = nextTicks
+    setDraftStaggerTicks(nextTicks)
+    if (!selectedClip || selectedClip.kind !== 'patch') return
+    const animatedSet = collectAnimatedPatchKeys(selectedClip.keyframes)
+    if (animatedSet.has('staggerTicks')) {
+      const localMs = Math.max(
+        0,
+        Math.min(
+          selectedClip.durationMs,
+          Math.round((playheadRef.current - selectedClip.startMs) / 10) * 10,
+        ),
+      )
+      upsertClipKeyframeFields(selectedClip.id, localMs, { staggerTicks: nextTicks }, true)
+      if (!playback?.playing) setPreviewMode('timeline')
       return
     }
-    if (clip.targetIds && clip.targetIds.length > 0) {
-      onSelectedIdsChange([...clip.targetIds])
-    }
-    const localMs = Math.max(
-      0,
-      Math.min(clip.durationMs, Math.round((playheadRef.current - clip.startMs) / 10) * 10),
-    )
-    if (playheadRef.current < clip.startMs || playheadRef.current > clip.startMs + clip.durationMs) {
-      seekToMs(clip.startMs + localMs, true)
-    }
-    const evaluated = evaluateClipPatchAt(clip, localMs)
-    draftRef.current = evaluated
-    setDraft(evaluated)
-    setPreviewMode('timeline')
-    setKfEditClipId(clip.id)
+    autoSaveSelectedClip({ staggerTicks: nextTicks })
   }
 
   const autoSaveSelectedClip = (overrides?: {
@@ -3025,7 +3024,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       (selectedClipIdsRef.current.length === 1
         ? projectRef.current.clips.find((c) => c.id === selectedClipIdsRef.current[0]) ?? null
         : null)
-    if (!clip || clip.kind !== 'patch' || kfEditClipIdRef.current === clip.id) return
+    if (!clip || clip.kind !== 'patch') return
 
     const nowPerf = performance.now()
     if (
@@ -3708,7 +3707,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     projectRef.current = imported
     setProject(imported)
     setSelectedClipIds([])
-    setKfEditClipId('')
     undoStackRef.current.length = 0
     redoStackRef.current.length = 0
     setHistoryMeta({ undo: 0, redo: 0 })
@@ -4129,7 +4127,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
                     const clipRight = left + width
                     const isSelected = selectedClipSet.has(c.id)
                     if (clipRight < viewRange.startPx || left > viewRange.endPx) {
-                      if (!isSelected && c.id !== kfEditClipId) return null
+                      if (!isSelected) return null
                     }
                     const isCompact = width < 28
                     const isMicro = width < 12
@@ -4390,7 +4388,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       viewRange,
       selectedClipSet,
       activeTrackId,
-      kfEditClipId,
       playheadMs,
       activeBeats,
       manualBeatSet,
@@ -4401,8 +4398,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   )
 
   const elementKeyframes = useMemo<ElementKeyframeControls | null>(() => {
-    const target =
-      kfEditClip ?? (selectedClip && selectedClip.kind === 'patch' ? selectedClip : null)
+    const target = selectedClip && selectedClip.kind === 'patch' ? selectedClip : null
     if (!target) return null
     const sorted = sortKeyframes(target.keyframes)
     const localMs = Math.max(
@@ -4424,7 +4420,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       animatedKeys,
       onToggleElementKeyframe: (keys) => toggleElementKeyframeRef.current(clipId, keys),
     }
-  }, [kfEditClip, selectedClip, playheadMs])
+  }, [selectedClip, playheadMs])
 
   return (
     <div ref={rootRef} className="mk-show-nle">
@@ -4605,7 +4601,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             selectedIds={selectedIds}
             onSelectedIdsChange={(ids) => {
               onSelectedIdsChange(ids)
-              if (selectedClip?.kind === 'patch' && !kfEditClip && ids.length > 0) {
+              if (selectedClip?.kind === 'patch' && ids.length > 0) {
                 autoSaveSelectedClip({ ids })
               }
               if (!playback?.playing) setPreviewMode('staging')
@@ -4615,21 +4611,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
               const next = { ...draftRef.current, ...patch }
               draftRef.current = next
               setDraft(next)
-              if (kfEditClip) {
-                const localMs = Math.max(
-                  0,
-                  Math.min(
-                    kfEditClip.durationMs,
-                    Math.round((playheadRef.current - kfEditClip.startMs) / 10) * 10,
-                  ),
-                )
-                const normalized = normalizePatchForTargets(next, kfEditClip.targetIds ?? [])
-                const changedKeys = Object.keys(patch) as CuePatchKey[]
-                const partial = pickPatchKeys(normalized, changedKeys)
-                upsertClipKeyframeFields(kfEditClip.id, localMs, partial, true)
-                if (!playback?.playing) setPreviewMode('timeline')
-                return
-              }
               if (selectedClip?.kind === 'patch') {
                 const hasKfs = (selectedClip.keyframes?.length ?? 0) > 0
                 autoSaveSelectedClip({ patch: next, changedPatch: patch })
@@ -4648,17 +4629,11 @@ export const ShowWorkspace = memo(function ShowWorkspace({
                 draftLabelRef.current = ''
                 setDraftLabel('')
               }
-              if (kfEditClip) {
-                const localMs = Math.max(
-                  0,
-                  Math.min(kfEditClip.durationMs, Math.round((playheadMs - kfEditClip.startMs) / 10) * 10),
-                )
-                upsertClipKeyframe(kfEditClip.id, localMs, next)
-                if (!playback?.playing) setPreviewMode('timeline')
-                return
-              }
               if (selectedClip?.kind === 'patch') {
+                const hasKfs = (selectedClip.keyframes?.length ?? 0) > 0
                 autoSaveSelectedClip({ patch: next })
+                if (!playback?.playing) setPreviewMode(hasKfs ? 'timeline' : 'staging')
+                return
               }
               if (!playback?.playing) setPreviewMode('staging')
             }}
@@ -4673,40 +4648,16 @@ export const ShowWorkspace = memo(function ShowWorkspace({
               const picked = cuePatchFromLightingState(live)
               draftRef.current = picked
               setDraft(picked)
-              if (kfEditClip) {
-                const localMs = Math.max(
-                  0,
-                  Math.min(kfEditClip.durationMs, Math.round((playheadRef.current - kfEditClip.startMs) / 10) * 10),
-                )
-                upsertClipKeyframe(kfEditClip.id, localMs, picked)
-                setPreviewMode('timeline')
-                onToast(`已从 ${f.name} 吸取并写入关键帧`)
-                return
-              }
               if (selectedClip?.kind === 'patch') {
+                const hasKfs = (selectedClip.keyframes?.length ?? 0) > 0
                 autoSaveSelectedClip({ patch: picked })
-                setPreviewMode('staging')
+                setPreviewMode(hasKfs ? 'timeline' : 'staging')
                 onToast(`已从 ${f.name} 吸取并更新切片`)
                 return
               }
               setPreviewMode('staging')
               onToast(`已从 ${f.name} 吸取当前状态`)
             }}
-            keyframeEdit={
-              kfEditClip
-                ? {
-                    clipLabel: kfEditClip.label,
-                    offsetMs: Math.max(
-                      0,
-                      Math.min(
-                        kfEditClip.durationMs,
-                        Math.round((playheadMs - kfEditClip.startMs) / 10) * 10,
-                      ),
-                    ),
-                    onExit: () => setKfEditClipId(''),
-                  }
-                : null
-            }
             editingClip={
               selectedClip && selectedClip.kind === 'patch'
                 ? (() => {
@@ -4730,22 +4681,17 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             draftDurationMs={draftDurationMs}
             onDraftDurationChange={(ms) => {
               setDraftDurationMs(ms)
-              if (selectedClip?.kind === 'patch' && !kfEditClip) {
+              if (selectedClip?.kind === 'patch') {
                 autoSaveSelectedClip({ durationMs: ms })
               }
             }}
             draftStaggerTicks={draftStaggerTicks}
-            onDraftStaggerChange={(ticks) => {
-              setDraftStaggerTicks(ticks)
-              if (selectedClip?.kind === 'patch' && !kfEditClip) {
-                autoSaveSelectedClip({ staggerTicks: ticks })
-              }
-            }}
+            onDraftStaggerChange={handleStaggerTicksChange}
             draftLabel={draftLabel}
             onDraftLabelChange={(s) => {
               draftLabelRef.current = s
               setDraftLabel(s)
-              if (selectedClip?.kind === 'patch' && !kfEditClip) {
+              if (selectedClip?.kind === 'patch') {
                 autoSaveSelectedClip({ label: s })
               }
             }}
@@ -5193,13 +5139,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
                       >
                         <ChevronRight size={12} strokeWidth={1.7} />
                       </button>
-                      <button
-                        type="button"
-                        className={`mk-btn sm ${kfEditClipId === selectedClip.id ? 'primary' : ''}`}
-                        onClick={() => handleToggleKfEdit(selectedClip)}
-                      >
-                        {kfEditClipId === selectedClip.id ? '退出调参' : '关键帧调参'}
-                      </button>
                       <select
                         className="mk-select"
                         style={{ height: 24, fontSize: 11.5 }}
@@ -5247,12 +5186,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
                     max={40}
                     step={1}
                     style={{ width: 54, height: 24, fontSize: 11.5 }}
-                    value={selectedClip.staggerTicks ?? 0}
-                    onChange={(e) => {
-                      const nextStagger = Math.max(0, Math.min(40, Number(e.target.value) || 0))
-                      updateSelectedClip({ staggerTicks: nextStagger })
-                      setDraftStaggerTicks(nextStagger)
-                    }}
+                    value={draftStaggerTicks}
+                    onChange={(e) => handleStaggerTicksChange(Number(e.target.value) || 0)}
                   />
                   <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>tick</span>
                 </label>
