@@ -1,0 +1,357 @@
+:root {
+  --dur-press: 65ms;
+  --dur-fast: 150ms;
+  --dur-tab: 220ms;
+  --dur-panel: 260ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+}
+
+[data-reduce-motion='true'] *,
+[data-reduce-motion='true'] *::before,
+[data-reduce-motion='true'] *::after {
+  transition-duration: 0.01ms !important;
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+@keyframes mkEnter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mkSlideFromRight {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes mkSlideFromLeft {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes mkSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mkToastIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mkToastOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+}
+
+@keyframes mkToastProgress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes mkPulseDot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes mkGhostPop {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes mkInlineExpand {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.mk-view-enter {
+  animation: mkEnter var(--dur-tab) var(--ease-out);
+}
+
+.mk-view-from-right {
+  animation: mkSlideFromRight var(--dur-tab) var(--ease-out);
+}
+
+.mk-view-from-left {
+  animation: mkSlideFromLeft var(--dur-tab) var(--ease-out);
+}
+
+.mk-nav-indicator {
+  transition:
+    transform var(--dur-tab) var(--ease-out),
+    width var(--dur-tab) var(--ease-out);
+}
+
+.mk-btn,
+.mk-tab-btn,
+.mk-group-toggle,
+.mk-group-label,
+.mk-swatch-btn,
+.mk-fixture-item,
+.mk-drag-card,
+.mk-scene-row {
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.mk-clip {
+  transition:
+    background-color 90ms ease,
+    border-color 90ms ease;
+}
+
+.mk-clip.is-dragging,
+.mk-kf-diamond.is-dragging {
+  transition: none !important;
+}
+
+.mk-btn:active:not(:disabled),
+.mk-tab-btn:active:not(:disabled),
+.mk-group-toggle:active:not(:disabled),
+.mk-group-label:active:not(:disabled),
+.mk-swatch-btn:active:not(:disabled) {
+  transform: scale(0.97);
+  transition-duration: var(--dur-press);
+}
+
+.mk-chevron {
+  transition: transform var(--dur-tab) var(--ease-out);
+  flex-shrink: 0;
+}
+
+.mk-chevron.open {
+  transform: rotate(90deg);
+}
+
+.mk-accordion {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows var(--dur-tab) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.mk-accordion.collapsed {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.mk-accordion-inner {
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mk-toast-enter {
+  animation: mkToastIn var(--dur-panel) var(--ease-spring) forwards;
+}
+
+.mk-toast-leave {
+  animation: mkToastOut 180ms var(--ease-in) forwards;
+}
+
+.mk-toast-bar {
+  transform-origin: left center;
+  animation: mkToastProgress 3.2s cubic-bezier(0.2, 0.8, 0.4, 1) forwards;
+}
+
+.mk-clip-inspector {
+  animation: mkSlideUp var(--dur-fast) var(--ease-out);
+}
+
+.mk-inline-create {
+  animation: mkInlineExpand var(--dur-fast) var(--ease-out);
+}
+
+.mk-pill.warn .mk-dot {
+  animation: mkPulseDot 1.4s ease-in-out infinite;
+}
+
+@keyframes mkSkelShimmer {
+  from {
+    background-position-x: 100vw;
+  }
+  to {
+    background-position-x: -100vw;
+  }
+}
+
+@keyframes mkTopProgressLoad {
+  0% {
+    transform: scaleX(0.04);
+  }
+  18% {
+    transform: scaleX(0.36);
+  }
+  60% {
+    transform: scaleX(0.72);
+  }
+  100% {
+    transform: scaleX(0.88);
+  }
+}
+
+@keyframes mkTopProgressFinish {
+  0% {
+    transform: scaleX(0.75);
+    opacity: 1;
+  }
+  55% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 0;
+  }
+}
+
+@keyframes mkSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes mkContentReveal {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mk-skel,
+.mk-skel-card {
+  animation: mkSkelShimmer 1.5s linear infinite;
+}
+
+.mk-top-progress-fill.loading {
+  animation: mkTopProgressLoad 1.8s cubic-bezier(0.16, 0.84, 0.28, 1) forwards;
+}
+
+.mk-top-progress-fill.finishing {
+  animation: mkTopProgressFinish 440ms var(--ease-out) forwards;
+}
+
+.mk-skel-spinner {
+  animation: mkSpin 0.8s linear infinite;
+}
+
+.mk-skeleton-overlay {
+  transition: opacity 220ms var(--ease-out);
+}
+
+.mk-skeleton-overlay.leaving {
+  opacity: 0;
+}
+
+.mk-viewport-skeleton {
+  transition: opacity 240ms var(--ease-out);
+}
+
+.mk-viewport-skeleton.hidden {
+  opacity: 0;
+}
+
+.mk-content-reveal {
+  animation: mkContentReveal 260ms cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+.mk-kf-diamond {
+  transition: transform var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+
+@keyframes mkCtxIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.mk-ctx-menu {
+  animation: mkCtxIn 120ms var(--ease-out);
+}

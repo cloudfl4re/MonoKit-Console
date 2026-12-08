@@ -1,0 +1,13 @@
+{
+  "name": "MonoKit-Console",
+  "version": "1.0.0",
+  "author": "cloudfl4re",
+  "identifier": "dev.cloudfl4re.monokit.console",
+  "icon": "resources/icon.png",
+  "frontend": {
+    "dir": "frontend",
+    "devCommand": "npm run dev",
+    "buildCommand": "npm run build",
+    "distDir": "frontend/dist"
+  }
+}

@@ -1,0 +1,323 @@
+import { memo, useEffect, useRef, useState } from 'react'
+import { ExternalLink, Eye, EyeOff, Layers, RotateCcw } from 'lucide-react'
+import { COPY } from '../copy/strings'
+import { liveFrameBus } from '../engine/liveFrameBus'
+import { StageRenderer, type CameraPreset, type RenderMode, type TelemetryStats } from '../engine/stageRenderer'
+import { ViewportSkeleton } from './TransitionLoader'
+import type {
+  ConnectionStatus,
+  ExportedSceneSummary,
+  LightingState,
+  SceneDocument,
+  Snapshot,
+} from '../types/monokit'
+
+interface ViewportPanelProps {
+  active?: boolean
+  useShowBus?: boolean
+  onReady?: () => void
+  sceneDoc: SceneDocument | null
+  scenes: ExportedSceneSummary[]
+  activeSceneName: string
+  onSelectScene: (name: string) => void
+  snapshot: Snapshot | null
+  showOverrides?: Record<string, LightingState> | null
+  optimisticOverrides?: Record<string, LightingState> | null
+  selectedIds: string[]
+  onSelectFixture: (id: string, additive: boolean) => void
+  renderMode?: RenderMode
+  onRenderModeChange?: (mode: RenderMode) => void
+  status: ConnectionStatus | null
+  standalone?: boolean
+  onDetachPreview?: () => void
+  cameraPresetSignal?: { preset: CameraPreset; seq: number }
+  onCameraPreset?: (preset: CameraPreset) => void
+}
+
+const UNLOADED_DOC = Symbol('unloaded')
+
+export const ViewportPanel = memo(function ViewportPanel({
+  active = true,
+  useShowBus = false,
+  onReady,
+  sceneDoc,
+  scenes,
+  activeSceneName,
+  onSelectScene,
+  snapshot,
+  showOverrides = null,
+  optimisticOverrides = null,
+  selectedIds,
+  onSelectFixture,
+  renderMode = 'vanilla',
+  status,
+  standalone = false,
+  onDetachPreview,
+  cameraPresetSignal,
+  onCameraPreset,
+}: ViewportPanelProps) {
+  const mountRef = useRef<HTMLDivElement | null>(null)
+  const rendererRef = useRef<StageRenderer | null>(null)
+  const onSelectFixtureRef = useRef(onSelectFixture)
+  onSelectFixtureRef.current = onSelectFixture
+  const onReadyRef = useRef(onReady)
+  onReadyRef.current = onReady
+  const loadedDocRef = useRef<SceneDocument | null | typeof UNLOADED_DOC>(UNLOADED_DOC)
+  const loadGenRef = useRef(0)
+  const disposedRef = useRef(false)
+  const [sceneLoading, setSceneLoading] = useState(true)
+  const [beamsVisible, setBeamsVisible] = useState(true)
+  const [stats, setStats] = useState<TelemetryStats>({
+    fps: 0,
+    drawCalls: 0,
+    activeBeams: 0,
+    fixtureCount: 0,
+    blockCount: 0,
+  })
+  const latestRef = useRef({
+    active,
+    useShowBus,
+    sceneDoc,
+    snapshot,
+    showOverrides,
+    optimisticOverrides,
+    selectedIds,
+    renderMode,
+    beamsVisible,
+    serverTimeMs: status?.serverTimeMs,
+  })
+  latestRef.current = {
+    active,
+    useShowBus,
+    sceneDoc,
+    snapshot,
+    showOverrides,
+    optimisticOverrides,
+    selectedIds,
+    renderMode,
+    beamsVisible,
+    serverTimeMs: status?.serverTimeMs,
+  }
+
+  const runLoad = async (renderer: StageRenderer, doc: SceneDocument | null) => {
+    const gen = ++loadGenRef.current
+    setSceneLoading(true)
+    await new Promise<void>((r) => requestAnimationFrame(() => r()))
+    if (disposedRef.current || gen !== loadGenRef.current) return
+    try {
+      loadedDocRef.current = doc
+      await renderer.loadScene(doc)
+    } catch {
+      // Keep viewport interactive if scene asset loading fails
+    }
+    if (disposedRef.current || gen !== loadGenRef.current) return
+    await new Promise<void>((r) => requestAnimationFrame(() => r()))
+    if (disposedRef.current || gen !== loadGenRef.current) return
+    setSceneLoading(false)
+    onReadyRef.current?.()
+  }
+
+  useEffect(() => {
+    const el = mountRef.current
+    if (!el) return
+    disposedRef.current = false
+    const rafId = requestAnimationFrame(() => {
+      if (disposedRef.current) return
+      let renderer: StageRenderer
+      try {
+        renderer = new StageRenderer(el, {
+          onSelectFixture: (id, additive) => onSelectFixtureRef.current(id, additive),
+          onTelemetry: (s) => setStats(s),
+        })
+      } catch {
+        setSceneLoading(false)
+        onReadyRef.current?.()
+        return
+      }
+      rendererRef.current = renderer
+      const cur = latestRef.current
+      renderer.setRenderMode(cur.renderMode)
+      renderer.setBeamsVisible(cur.beamsVisible)
+      renderer.setSelectedIds(cur.selectedIds)
+      if (cur.useShowBus) {
+        const snapShow = liveFrameBus.getShowSnapshot()
+        renderer.applyShowFrameEvent({
+          reset: true,
+          playing: snapShow.playing,
+          timeMs: snapShow.timeMs,
+          changes: snapShow.states,
+        })
+      } else {
+        renderer.setShowOverrides(cur.showOverrides)
+      }
+      renderer.setOptimisticOverrides(cur.optimisticOverrides ?? null)
+      if (cur.serverTimeMs) renderer.setServerTimeMs(cur.serverTimeMs)
+      renderer.updateSnapshot(cur.snapshot)
+      const udpSnap = liveFrameBus.getUdpSnapshot()
+      if (udpSnap.serverTimeMs > 0) {
+        renderer.setServerTimeMs(udpSnap.serverTimeMs)
+      }
+      renderer.setPaused(!cur.active)
+      if (cur.active) {
+        void runLoad(renderer, cur.sceneDoc)
+      }
+    })
+    return () => {
+      disposedRef.current = true
+      cancelAnimationFrame(rafId)
+      loadGenRef.current++
+      loadedDocRef.current = UNLOADED_DOC
+      if (rendererRef.current) {
+        rendererRef.current.dispose()
+        rendererRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    const r = rendererRef.current
+    if (!r) return
+    r.setPaused(!active)
+    if (!active) return
+    if (loadedDocRef.current !== sceneDoc) {
+      void runLoad(r, sceneDoc)
+    }
+  }, [active, sceneDoc])
+
+  useEffect(() => {
+    rendererRef.current?.updateSnapshot(snapshot)
+  }, [snapshot])
+
+  useEffect(() => {
+    if (!active) return
+    return liveFrameBus.subscribeUdp((frame) => {
+      rendererRef.current?.applyUdpFrame(frame)
+    })
+  }, [active])
+
+  useEffect(() => {
+    if (!active || !useShowBus) return
+    const snapShow = liveFrameBus.getShowSnapshot()
+    rendererRef.current?.applyShowFrameEvent({
+      reset: true,
+      playing: snapShow.playing,
+      timeMs: snapShow.timeMs,
+      changes: snapShow.states,
+    })
+    return liveFrameBus.subscribeShowFrame((ev) => {
+      rendererRef.current?.applyShowFrameEvent(ev)
+    })
+  }, [active, useShowBus])
+
+  useEffect(() => {
+    if (!useShowBus) {
+      rendererRef.current?.setShowOverrides(showOverrides)
+    }
+  }, [useShowBus, showOverrides])
+
+  useEffect(() => {
+    rendererRef.current?.setOptimisticOverrides(optimisticOverrides)
+  }, [optimisticOverrides])
+
+  useEffect(() => {
+    rendererRef.current?.setSelectedIds(selectedIds)
+  }, [selectedIds])
+
+  useEffect(() => {
+    rendererRef.current?.setRenderMode(renderMode)
+  }, [renderMode])
+
+  useEffect(() => {
+    rendererRef.current?.setBeamsVisible(beamsVisible)
+  }, [beamsVisible])
+
+  useEffect(() => {
+    if (cameraPresetSignal) {
+      rendererRef.current?.setCameraPreset(cameraPresetSignal.preset)
+    }
+  }, [cameraPresetSignal])
+
+  const triggerPreset = (preset: CameraPreset) => {
+    rendererRef.current?.setCameraPreset(preset)
+    onCameraPreset?.(preset)
+  }
+
+  return (
+    <div className="mk-viewport">
+      <div ref={mountRef} style={{ width: '100%', height: '100%' }} />
+      <ViewportSkeleton
+        visible={sceneLoading}
+        label={activeSceneName ? `正在载入 ${activeSceneName}` : '正在准备 3D 舞台'}
+      />
+
+      <div className="mk-viewport-hud">
+        <div className="mk-hud-group mk-hud-scene">
+          {standalone && (
+            <img src="/monoprism.png" alt="MonoPrism" className="mk-brand-logo sm" style={{ marginLeft: 2 }} />
+          )}
+          <Layers size={13} strokeWidth={1.5} style={{ marginLeft: 3, color: 'var(--text-secondary)', flexShrink: 0 }} />
+          <select
+            className="mk-select"
+            value={activeSceneName}
+            onChange={(e) => onSelectScene(e.target.value)}
+          >
+            <option value="">{COPY.viewport.selectScene}</option>
+            {scenes.map((s) => (
+              <option key={s.name} value={s.name}>
+                {s.name} · {s.fixtureCount} 盏
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            className={`mk-btn sm ${beamsVisible ? 'active' : ''}`}
+            onClick={() => setBeamsVisible((v) => !v)}
+          >
+            {beamsVisible ? <Eye size={14} strokeWidth={1.5} /> : <EyeOff size={14} strokeWidth={1.5} />}
+            {beamsVisible ? COPY.viewport.beamsOn : COPY.viewport.beamsOff}
+          </button>
+        </div>
+
+        <div className="mk-hud-group">
+          {COPY.viewport.cameras.map((cam) => (
+            <button
+              key={cam.id}
+              type="button"
+              className="mk-btn sm"
+              onClick={() => triggerPreset(cam.id)}
+            >
+              {cam.id === 'reset' && <RotateCcw size={13} strokeWidth={1.5} />}
+              {cam.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="mk-hud-group tabular" style={{ fontSize: 11, padding: '3px 6px', gap: 6 }}>
+          <span>{stats.fps} FPS</span>
+          <span style={{ color: 'var(--text-secondary)' }}>{stats.activeBeams}/{stats.fixtureCount} 光束</span>
+          <span style={{ color: 'var(--text-secondary)' }}>
+            {status?.udpState === 'active'
+              ? `UDP ${status.udpRttMs}ms`
+              : status?.udpState === 'ws_fallback'
+                ? 'WS 回退'
+                : '离线'}
+          </span>
+          {!standalone && onDetachPreview && (
+            <button type="button" className="mk-btn sm" onClick={onDetachPreview}>
+              <ExternalLink size={13} strokeWidth={1.5} />
+              {COPY.nav.detachPreview}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!sceneDoc && stats.fixtureCount === 0 && (
+        <div className="mk-viewport-empty" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <img src="/monoprism.png" alt="MonoPrism" className="mk-empty-logo" />
+          <div style={{ fontWeight: 600 }}>{COPY.viewport.emptyTitle}</div>
+        </div>
+      )}
+    </div>
+  )
+})
