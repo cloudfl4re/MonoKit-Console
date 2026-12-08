@@ -1793,9 +1793,11 @@ export class StageRenderer {
 
     const onContextMenu = (e: MouseEvent) => e.preventDefault()
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space' || e.key === ' ') return
       this.keys.add(e.code)
     }
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' || e.key === ' ') return
       this.keys.delete(e.code)
       this.saveCameraState(true)
     }

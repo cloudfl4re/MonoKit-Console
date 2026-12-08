@@ -207,7 +207,25 @@ func (s *ShowService) ImportProject(ctx context.Context) (*show.ShowProject, err
 	if err != nil || len(paths) == 0 {
 		return nil, err
 	}
-	srcPath := paths[0]
+	return s.importProjectFromPath(paths[0])
+}
+
+func (s *ShowService) ImportProjectFile(_ context.Context, srcPath string) (*show.ShowProject, error) {
+	clean := strings.TrimSpace(srcPath)
+	if clean == "" {
+		return nil, fmt.Errorf("文件路径为空")
+	}
+	return s.importProjectFromPath(clean)
+}
+
+func (s *ShowService) importProjectFromPath(srcPath string) (*show.ShowProject, error) {
+	info, err := os.Stat(srcPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("不支持导入文件夹，请拖入 .mkpack 或 .json 文件")
+	}
 
 	f, err := os.Open(srcPath)
 	if err != nil {

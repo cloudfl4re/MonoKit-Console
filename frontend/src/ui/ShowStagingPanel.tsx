@@ -1,9 +1,20 @@
 import { memo, useEffect, useMemo, useState } from 'react'
-import { ChevronRight, Copy, GripVertical, Plus, RotateCcw } from 'lucide-react'
+import { ChevronRight, Copy, Diamond, GripVertical, Plus, RotateCcw } from 'lucide-react'
 import { COPY } from '../copy/strings'
-import { summarizePatchLabel, type ShowFixtureItem } from '../engine/showEvaluator'
+import {
+  summarizePatchLabel,
+  type CuePatchKey,
+  type ShowFixtureItem,
+} from '../engine/showEvaluator'
 import type { CuePatch, PlayerPos } from '../types/monokit'
 import { ColorSquarePicker } from './ColorSquarePicker'
+
+export interface ElementKeyframeControls {
+  clipId: string
+  activeKeys: Set<CuePatchKey>
+  animatedKeys: Set<CuePatchKey>
+  onToggleElementKeyframe: (keys: readonly CuePatchKey[]) => void
+}
 
 interface ShowStagingPanelProps {
   fixtures: ShowFixtureItem[]
@@ -32,6 +43,7 @@ interface ShowStagingPanelProps {
     label: string
     targetKind?: string
   } | null
+  elementKeyframes?: ElementKeyframeControls | null
 }
 
 type StagingSubTab = 'basic' | 'motion' | 'fx'
@@ -59,6 +71,7 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
   onInsertAtPlayhead,
   keyframeEdit,
   editingClip,
+  elementKeyframes,
 }: ShowStagingPanelProps) {
   const [kindTab, setKindTab] = useState<string>('profile')
   const [subTab, setSubTab] = useState<StagingSubTab>('basic')
@@ -183,6 +196,33 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
     draft.colorMode === 'HSV_GRADIENT'
       ? { background: 'linear-gradient(135deg, #ff4e50, #f9d423, #22d3ee, #a855f7)' }
       : { background: draft.enabled === false ? '#2c303a' : hexColor }
+
+  const renderKfBtn = (keys: readonly CuePatchKey[], label: string) => {
+    const enabled = !!elementKeyframes
+    const isActive = enabled && keys.some((k) => elementKeyframes.activeKeys.has(k))
+    const isAnimated = enabled && !isActive && keys.some((k) => elementKeyframes.animatedKeys.has(k))
+    const title = !enabled
+      ? '先选中切片'
+      : isActive
+        ? `移除「${label}」关键帧`
+        : `添加「${label}」关键帧`
+    return (
+      <button
+        type="button"
+        className={`mk-kf-prop-btn ${isActive ? 'is-active' : isAnimated ? 'is-animated' : ''}`}
+        disabled={!enabled}
+        title={title}
+        aria-label={title}
+        aria-pressed={isActive}
+        onClick={(e) => {
+          e.stopPropagation()
+          elementKeyframes?.onToggleElementKeyframe(keys)
+        }}
+      >
+        <Diamond size={10} strokeWidth={2} fill={isActive ? 'currentColor' : 'none'} />
+      </button>
+    )
+  }
 
   return (
     <div className="mk-show-staging">
@@ -431,28 +471,34 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
             <>
               <div className="mk-card" style={{ padding: 8, gap: 8 }}>
                 <div className="mk-card-head">
-                  <span>开关与{COPY.console.intensity}</span>
-                  <div className="mk-chip-row">
-                    <button
-                      type="button"
-                      className={`mk-btn sm ${draft.enabled !== false ? 'primary' : ''}`}
-                      onClick={() => onDraftChange({ enabled: true })}
-                    >
-                      {COPY.console.switchOn}
-                    </button>
-                    <button
-                      type="button"
-                      className={`mk-btn sm ${draft.enabled === false ? 'active' : ''}`}
-                      onClick={() => onDraftChange({ enabled: false })}
-                    >
-                      {COPY.console.switchOff}
-                    </button>
+                  <span>开关</span>
+                  <div className="mk-card-head-actions">
+                    <div className="mk-chip-row">
+                      <button
+                        type="button"
+                        className={`mk-btn sm ${draft.enabled !== false ? 'primary' : ''}`}
+                        onClick={() => onDraftChange({ enabled: true })}
+                      >
+                        {COPY.console.switchOn}
+                      </button>
+                      <button
+                        type="button"
+                        className={`mk-btn sm ${draft.enabled === false ? 'active' : ''}`}
+                        onClick={() => onDraftChange({ enabled: false })}
+                      >
+                        {COPY.console.switchOff}
+                      </button>
+                    </div>
+                    {renderKfBtn(['enabled'], '开关')}
                   </div>
                 </div>
                 <div className="mk-slider-row">
                   <div className="mk-slider-label">
                     <span>{COPY.console.intensity}</span>
-                    <span className="tabular">{Math.round((draft.intensity ?? 1) * 100)}%</span>
+                    <div className="mk-slider-label-right">
+                      <span className="tabular">{Math.round((draft.intensity ?? 1) * 100)}%</span>
+                      {renderKfBtn(['intensity'], COPY.console.intensity)}
+                    </div>
                   </div>
                   <input
                     className="mk-range"
@@ -470,21 +516,24 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                 <div className="mk-card" style={{ padding: 8, gap: 6 }}>
                   <div className="mk-card-head">
                     <span>{COPY.console.laserSection}</span>
-                    <div className="mk-chip-row">
-                      <button
-                        type="button"
-                        className={`mk-btn sm ${!draft.laserSheet ? 'active' : ''}`}
-                        onClick={() => onDraftChange({ laserSheet: false })}
-                      >
-                        {COPY.console.laserSeparate}
-                      </button>
-                      <button
-                        type="button"
-                        className={`mk-btn sm ${draft.laserSheet ? 'active' : ''}`}
-                        onClick={() => onDraftChange({ laserSheet: true })}
-                      >
-                        {COPY.console.laserSheet}
-                      </button>
+                    <div className="mk-card-head-actions">
+                      <div className="mk-chip-row">
+                        <button
+                          type="button"
+                          className={`mk-btn sm ${!draft.laserSheet ? 'active' : ''}`}
+                          onClick={() => onDraftChange({ laserSheet: false })}
+                        >
+                          {COPY.console.laserSeparate}
+                        </button>
+                        <button
+                          type="button"
+                          className={`mk-btn sm ${draft.laserSheet ? 'active' : ''}`}
+                          onClick={() => onDraftChange({ laserSheet: true })}
+                        >
+                          {COPY.console.laserSheet}
+                        </button>
+                      </div>
+                      {renderKfBtn(['laserSheet'], '激光模式')}
                     </div>
                   </div>
                 </div>
@@ -492,18 +541,28 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
 
               <div className="mk-card" style={{ padding: 8, gap: 8 }}>
                 <div className="mk-card-head">
+                  <span>颜色模式</span>
+                  <div className="mk-card-head-actions">
+                    <div className="mk-chip-row">
+                      {COPY.console.colorModes.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          className={`mk-btn sm ${(draft.colorMode ?? 'MANUAL') === m.id ? 'active' : ''}`}
+                          onClick={() => onDraftChange({ colorMode: m.id })}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                    {renderKfBtn(['colorMode'], '颜色模式')}
+                  </div>
+                </div>
+                <div className="mk-slider-label">
                   <span>{COPY.console.colorSection}</span>
-                  <div className="mk-chip-row">
-                    {COPY.console.colorModes.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`mk-btn sm ${(draft.colorMode ?? 'MANUAL') === m.id ? 'active' : ''}`}
-                        onClick={() => onDraftChange({ colorMode: m.id })}
-                      >
-                        {m.label}
-                      </button>
-                    ))}
+                  <div className="mk-slider-label-right">
+                    <span className="tabular">{hexColor.toUpperCase()}</span>
+                    {renderKfBtn(['color'], COPY.console.colorSection)}
                   </div>
                 </div>
                 <ColorSquarePicker
@@ -516,7 +575,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.hsvSpeed}</span>
-                        <span className="tabular">{(draft.hsvSpeed ?? 3).toFixed(1)}</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.hsvSpeed ?? 3).toFixed(1)}</span>
+                          {renderKfBtn(['hsvSpeed'], COPY.console.hsvSpeed)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -531,7 +593,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.hsvPhase}</span>
-                        <span className="tabular">{(draft.phase ?? 0).toFixed(0)}°</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.phase ?? 0).toFixed(0)}°</span>
+                          {renderKfBtn(['phase'], COPY.console.hsvPhase)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -546,7 +611,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.hsvSat}</span>
-                        <span className="tabular">{(draft.saturation ?? 1).toFixed(2)}</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.saturation ?? 1).toFixed(2)}</span>
+                          {renderKfBtn(['saturation'], COPY.console.hsvSat)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -561,7 +629,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.hsvVal}</span>
-                        <span className="tabular">{(draft.value ?? 1).toFixed(2)}</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.value ?? 1).toFixed(2)}</span>
+                          {renderKfBtn(['value'], COPY.console.hsvVal)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -584,24 +655,30 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
               <div className="mk-card" style={{ padding: 8, gap: 8 }}>
                 <div className="mk-card-head">
                   <span>{COPY.console.motionSection}</span>
-                  <div className="mk-chip-row">
-                    {COPY.console.movements.map((mv) => (
-                      <button
-                        key={mv.id}
-                        type="button"
-                        className={`mk-btn sm ${(draft.movement ?? 'STATIC') === mv.id ? 'active' : ''}`}
-                        onClick={() => onDraftChange({ movement: mv.id })}
-                      >
-                        {mv.label}
-                      </button>
-                    ))}
+                  <div className="mk-card-head-actions">
+                    <div className="mk-chip-row">
+                      {COPY.console.movements.map((mv) => (
+                        <button
+                          key={mv.id}
+                          type="button"
+                          className={`mk-btn sm ${(draft.movement ?? 'STATIC') === mv.id ? 'active' : ''}`}
+                          onClick={() => onDraftChange({ movement: mv.id })}
+                        >
+                          {mv.label}
+                        </button>
+                      ))}
+                    </div>
+                    {renderKfBtn(['movement'], COPY.console.motionSection)}
                   </div>
                 </div>
                 <div className="mk-field-grid">
                   <div className="mk-slider-row">
                     <div className="mk-slider-label">
                       <span>{COPY.console.pan}</span>
-                      <span className="tabular">{(draft.pan ?? 0).toFixed(0)}°</span>
+                      <div className="mk-slider-label-right">
+                        <span className="tabular">{(draft.pan ?? 0).toFixed(0)}°</span>
+                        {renderKfBtn(['pan'], COPY.console.pan)}
+                      </div>
                     </div>
                     <input
                       className="mk-range"
@@ -616,7 +693,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                   <div className="mk-slider-row">
                     <div className="mk-slider-label">
                       <span>{COPY.console.tilt}</span>
-                      <span className="tabular">{(draft.tilt ?? 0).toFixed(0)}°</span>
+                      <div className="mk-slider-label-right">
+                        <span className="tabular">{(draft.tilt ?? 0).toFixed(0)}°</span>
+                        {renderKfBtn(['tilt'], COPY.console.tilt)}
+                      </div>
                     </div>
                     <input
                       className="mk-range"
@@ -632,7 +712,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.amplitude}</span>
-                        <span className="tabular">{(draft.amplitude ?? 35).toFixed(0)}°</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.amplitude ?? 35).toFixed(0)}°</span>
+                          {renderKfBtn(['amplitude'], COPY.console.amplitude)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -649,7 +732,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.freq}</span>
-                        <span className="tabular">{(draft.freq ?? 0.15).toFixed(2)}</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.freq ?? 0.15).toFixed(2)}</span>
+                          {renderKfBtn(['freq'], COPY.console.freq)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -666,7 +752,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.rotateSpeed}</span>
-                        <span className="tabular">{(draft.rotateSpeed ?? 4).toFixed(1)}</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.rotateSpeed ?? 4).toFixed(1)}</span>
+                          {renderKfBtn(['rotateSpeed'], COPY.console.rotateSpeed)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -682,7 +771,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                   <div className="mk-slider-row">
                     <div className="mk-slider-label">
                       <span>{COPY.console.beamLength}</span>
-                      <span className="tabular">{(draft.length ?? 28).toFixed(0)} 格</span>
+                      <div className="mk-slider-label-right">
+                        <span className="tabular">{(draft.length ?? 28).toFixed(0)} 格</span>
+                        {renderKfBtn(['length'], COPY.console.beamLength)}
+                      </div>
                     </div>
                     <input
                       className="mk-range"
@@ -697,7 +789,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                   <div className="mk-slider-row">
                     <div className="mk-slider-label">
                       <span>{COPY.console.beamAngle}</span>
-                      <span className="tabular">{(draft.angle ?? 16).toFixed(0)}°</span>
+                      <div className="mk-slider-label-right">
+                        <span className="tabular">{(draft.angle ?? 16).toFixed(0)}°</span>
+                        {renderKfBtn(['angle'], COPY.console.beamAngle)}
+                      </div>
                     </div>
                     <input
                       className="mk-range"
@@ -716,28 +811,34 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                 <div className="mk-card" style={{ padding: 8, gap: 8 }}>
                   <div className="mk-card-head">
                     <span>{COPY.console.laserSection}</span>
-                    <div className="mk-chip-row">
-                      <button
-                        type="button"
-                        className={`mk-btn sm ${!draft.laserSheet ? 'active' : ''}`}
-                        onClick={() => onDraftChange({ laserSheet: false })}
-                      >
-                        {COPY.console.laserSeparate}
-                      </button>
-                      <button
-                        type="button"
-                        className={`mk-btn sm ${draft.laserSheet ? 'active' : ''}`}
-                        onClick={() => onDraftChange({ laserSheet: true })}
-                      >
-                        {COPY.console.laserSheet}
-                      </button>
+                    <div className="mk-card-head-actions">
+                      <div className="mk-chip-row">
+                        <button
+                          type="button"
+                          className={`mk-btn sm ${!draft.laserSheet ? 'active' : ''}`}
+                          onClick={() => onDraftChange({ laserSheet: false })}
+                        >
+                          {COPY.console.laserSeparate}
+                        </button>
+                        <button
+                          type="button"
+                          className={`mk-btn sm ${draft.laserSheet ? 'active' : ''}`}
+                          onClick={() => onDraftChange({ laserSheet: true })}
+                        >
+                          {COPY.console.laserSheet}
+                        </button>
+                      </div>
+                      {renderKfBtn(['laserSheet'], '激光模式')}
                     </div>
                   </div>
                   <div className="mk-field-grid">
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.beamCount}</span>
-                        <span className="tabular">{draft.beamCount ?? 7}</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{draft.beamCount ?? 7}</span>
+                          {renderKfBtn(['beamCount'], COPY.console.beamCount)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -752,7 +853,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.fanAngle}</span>
-                        <span className="tabular">{(draft.fanAngle ?? 60).toFixed(0)}°</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.fanAngle ?? 60).toFixed(0)}°</span>
+                          {renderKfBtn(['fanAngle'], COPY.console.fanAngle)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -767,7 +871,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.fanRoll}</span>
-                        <span className="tabular">{(draft.fanRoll ?? 0).toFixed(0)}°</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.fanRoll ?? 0).toFixed(0)}°</span>
+                          {renderKfBtn(['fanRoll'], COPY.console.fanRoll)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -782,7 +889,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.thickness}</span>
-                        <span className="tabular">{(draft.thickness ?? 0.0625).toFixed(3)}</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.thickness ?? 0.0625).toFixed(3)}</span>
+                          {renderKfBtn(['thickness'], COPY.console.thickness)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -802,13 +912,16 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                 <div className="mk-card" style={{ padding: 8, gap: 6 }}>
                   <div className="mk-card-head">
                     <span>{COPY.console.followSection}</span>
-                    <button
-                      type="button"
-                      className={`mk-btn sm ${!draft.followTarget ? 'active' : ''}`}
-                      onClick={() => onDraftChange({ followTarget: '' })}
-                    >
-                      {COPY.console.followClear}
-                    </button>
+                    <div className="mk-card-head-actions">
+                      <button
+                        type="button"
+                        className={`mk-btn sm ${!draft.followTarget ? 'active' : ''}`}
+                        onClick={() => onDraftChange({ followTarget: '' })}
+                      >
+                        {COPY.console.followClear}
+                      </button>
+                      {renderKfBtn(['followTarget'], COPY.console.followSection)}
+                    </div>
                   </div>
                   <div className="mk-chip-row">
                     {players.map((p) => (
@@ -834,23 +947,26 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
             <div className="mk-card" style={{ padding: 8, gap: 8 }}>
               <div className="mk-card-head">
                 <span>{COPY.console.brightnessModeSection}</span>
-                <div className="mk-chip-row">
-                  {COPY.console.brightnessEffects.map((b) => (
-                    <button
-                      key={b.id}
-                      type="button"
-                      className={`mk-btn sm ${brightnessMode === b.id ? 'active' : ''}`}
-                      onClick={() =>
-                        onDraftChange({
-                          strobe: b.id === 'STROBE',
-                          breathe: b.id === 'BREATHE',
-                          flow: b.id === 'FLOW',
-                        })
-                      }
-                    >
-                      {b.label}
-                    </button>
-                  ))}
+                <div className="mk-card-head-actions">
+                  <div className="mk-chip-row">
+                    {COPY.console.brightnessEffects.map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        className={`mk-btn sm ${brightnessMode === b.id ? 'active' : ''}`}
+                        onClick={() =>
+                          onDraftChange({
+                            strobe: b.id === 'STROBE',
+                            breathe: b.id === 'BREATHE',
+                            flow: b.id === 'FLOW',
+                          })
+                        }
+                      >
+                        {b.label}
+                      </button>
+                    ))}
+                  </div>
+                  {renderKfBtn(['strobe', 'breathe', 'flow'], COPY.console.brightnessModeSection)}
                 </div>
               </div>
 
@@ -858,7 +974,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                 <div className="mk-slider-row">
                   <div className="mk-slider-label">
                     <span>{COPY.console.breathePeriod}</span>
-                    <span className="tabular">{(draft.breathePeriod ?? 3).toFixed(1)} s</span>
+                    <div className="mk-slider-label-right">
+                      <span className="tabular">{(draft.breathePeriod ?? 3).toFixed(1)} s</span>
+                      {renderKfBtn(['breathePeriod'], COPY.console.breathePeriod)}
+                    </div>
                   </div>
                   <input
                     className="mk-range"
@@ -876,7 +995,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                 <div className="mk-slider-row">
                   <div className="mk-slider-label">
                     <span>{COPY.console.strobeTicks}</span>
-                    <span className="tabular">{draft.strobeTicks ?? 4} tick</span>
+                    <div className="mk-slider-label-right">
+                      <span className="tabular">{draft.strobeTicks ?? 4} tick</span>
+                      {renderKfBtn(['strobeTicks'], COPY.console.strobeTicks)}
+                    </div>
                   </div>
                   <input
                     className="mk-range"
@@ -906,12 +1028,16 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                         {d.label}
                       </button>
                     ))}
+                    {renderKfBtn(['flowDirection'], '流动方向')}
                   </div>
                   <div className="mk-field-grid">
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.flowSpeed}</span>
-                        <span className="tabular">{(draft.flowSpeed ?? 6).toFixed(1)}</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.flowSpeed ?? 6).toFixed(1)}</span>
+                          {renderKfBtn(['flowSpeed'], COPY.console.flowSpeed)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -926,7 +1052,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.flowWidth}</span>
-                        <span className="tabular">{(draft.flowWidth ?? 3).toFixed(1)}</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.flowWidth ?? 3).toFixed(1)}</span>
+                          {renderKfBtn(['flowWidth'], COPY.console.flowWidth)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"
@@ -941,7 +1070,10 @@ export const ShowStagingPanel = memo(function ShowStagingPanel({
                     <div className="mk-slider-row">
                       <div className="mk-slider-label">
                         <span>{COPY.console.flowGap}</span>
-                        <span className="tabular">{(draft.flowGap ?? 2).toFixed(1)}</span>
+                        <div className="mk-slider-label-right">
+                          <span className="tabular">{(draft.flowGap ?? 2).toFixed(1)}</span>
+                          {renderKfBtn(['flowGap'], COPY.console.flowGap)}
+                        </div>
                       </div>
                       <input
                         className="mk-range"

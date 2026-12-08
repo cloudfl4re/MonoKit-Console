@@ -81,6 +81,7 @@ export const ShowAPI = {
   deleteProject: (id: string) => bridge().call<void>('Show.DeleteProject', id),
   exportProject: (proj: ShowProject) => bridge().call<string>('Show.ExportProject', proj),
   importProject: () => bridge().call<ShowProject | null>('Show.ImportProject'),
+  importProjectFile: (path: string) => bridge().call<ShowProject>('Show.ImportProjectFile', path),
   syncProject: (proj: ShowProject) => bridge().call<CompileSummary>('Show.SyncProject', proj),
   compile: (proj: ShowProject) => bridge().call<CompileSummary>('Show.Compile', proj),
   loadCompiled: (id: string) => bridge().call<CompiledShow>('Show.LoadCompiled', id),
@@ -112,4 +113,6 @@ export const AppEvents = {
     bridge().on('show:frame', cb),
   onShowError: (cb: (msg: string) => void) => bridge().on('show:error', cb),
   onPreviewSync: (cb: (payload: PreviewSyncPayload) => void) => bridge().on('preview:sync', cb),
+  onFileDrop: (cb: (payload: { paths: string[]; x: number; y: number }) => void) =>
+    bridge().on('mygo:file-drop', cb),
 }

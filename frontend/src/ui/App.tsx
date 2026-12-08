@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Film, PlugZap, Sliders } from 'lucide-react'
+import { Film, PlugZap, Sliders, Upload } from 'lucide-react'
 import { COPY } from '../copy/strings'
 import {
   AppEvents,
@@ -17,6 +17,7 @@ import type {
   ExportedSceneSummary,
   PlaybackState,
   SceneDocument,
+  ShowProject,
   Snapshot,
 } from '../types/monokit'
 import { ConnectionView } from './ConnectionView'
@@ -36,6 +37,38 @@ function sameList(a: string[], b: string[]): boolean {
     if (a[i] !== b[i]) return false
   }
   return true
+}
+
+function isTextEntryElement(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false
+  if (el.isContentEditable || el.tagName === 'TEXTAREA') return true
+  if (el.tagName === 'INPUT') {
+    const type = ((el as HTMLInputElement).type || 'text').toLowerCase()
+    return (
+      type === 'text' ||
+      type === 'search' ||
+      type === 'url' ||
+      type === 'email' ||
+      type === 'password' ||
+      type === 'tel'
+    )
+  }
+  return false
+}
+
+function pickDroppedProjectPath(paths: string[]): string | null {
+  let jsonFallback: string | null = null
+  for (const raw of paths) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const lower = trimmed.toLowerCase()
+    if (lower.endsWith('.mkpack')) return trimmed
+    if (!jsonFallback && lower.endsWith('.json')) {
+      jsonFallback = trimmed
+    }
+  }
+  return jsonFallback
 }
 
 export function App() {
@@ -86,11 +119,22 @@ export function App() {
     undefined,
   )
   const [toast, setToast] = useState<{ id: number; msg: string; leaving: boolean } | null>(null)
+  const [fileDragOver, setFileDragOver] = useState(false)
+  const [importedProjectSignal, setImportedProjectSignal] = useState<{
+    project: ShowProject
+    seq: number
+  } | null>(null)
   const toastTimersRef = useRef<{ fade?: number; clear?: number; seq: number }>({ seq: 0 })
   const progressTimerRef = useRef<number | undefined>(undefined)
   const skelLeaveTimerRef = useRef<number | undefined>(undefined)
   const readyTabsRef = useRef(readyTabs)
   readyTabsRef.current = readyTabs
+  const tabRef = useRef<MainTab>(tab)
+  tabRef.current = tab
+  const fileDragDepthRef = useRef(0)
+  const inPageDragRef = useRef(false)
+  const importingDropRef = useRef(false)
+  const handleDroppedFilesRef = useRef<(paths: string[]) => void>(() => {})
 
   const startProgress = useCallback(() => {
     if (progressTimerRef.current) {
@@ -259,6 +303,118 @@ export function App() {
     }
   }, [activeSceneName, loadSceneByName])
 
+  handleDroppedFilesRef.current = (paths: string[]) => {
+    if (isStandalonePreview || importingDropRef.current || !Array.isArray(paths) || paths.length === 0) {
+      return
+    }
+    const targetPath = pickDroppedProjectPath(paths)
+    if (!targetPath) {
+      pushToast('仅支持导入 .mkpack 或 .json 演出工程')
+      return
+    }
+    importingDropRef.current = true
+    void ShowAPI.importProjectFile(targetPath)
+      .then((imported) => {
+        if (!imported) return
+        setImportedProjectSignal((prev) => ({ project: imported, seq: (prev?.seq ?? 0) + 1 }))
+        switchTab('show')
+        pushToast(`已导入演出：${imported.name}`)
+      })
+      .catch((err) => {
+        pushToast(err instanceof Error ? err.message : '导入演出工程失败')
+      })
+      .finally(() => {
+        importingDropRef.current = false
+      })
+  }
+
+  useEffect(() => {
+    if (isStandalonePreview) return
+    const isExternalFileDrag = (e: DragEvent) =>
+      !inPageDragRef.current &&
+      !!e.dataTransfer &&
+      Array.from(e.dataTransfer.types).includes('Files')
+
+    const onDragStart = () => {
+      inPageDragRef.current = true
+    }
+    const onDragEnd = () => {
+      inPageDragRef.current = false
+      fileDragDepthRef.current = 0
+      setFileDragOver(false)
+    }
+    const onDragEnter = (e: DragEvent) => {
+      if (!isExternalFileDrag(e)) return
+      fileDragDepthRef.current += 1
+      setFileDragOver(true)
+    }
+    const onDragOver = (e: DragEvent) => {
+      if (!isExternalFileDrag(e)) return
+      e.preventDefault()
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+      setFileDragOver(true)
+    }
+    const onDragLeave = (e: DragEvent) => {
+      if (!isExternalFileDrag(e)) return
+      fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1)
+      if (fileDragDepthRef.current === 0) {
+        setFileDragOver(false)
+      }
+    }
+    const onDrop = (e: DragEvent) => {
+      fileDragDepthRef.current = 0
+      setFileDragOver(false)
+      inPageDragRef.current = false
+      if (isExternalFileDrag(e)) {
+        e.preventDefault()
+      }
+    }
+    const onBlur = () => {
+      fileDragDepthRef.current = 0
+      setFileDragOver(false)
+      inPageDragRef.current = false
+    }
+
+    window.addEventListener('dragstart', onDragStart, true)
+    window.addEventListener('dragend', onDragEnd, true)
+    window.addEventListener('dragenter', onDragEnter)
+    window.addEventListener('dragover', onDragOver)
+    window.addEventListener('dragleave', onDragLeave)
+    window.addEventListener('drop', onDrop)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('dragstart', onDragStart, true)
+      window.removeEventListener('dragend', onDragEnd, true)
+      window.removeEventListener('dragenter', onDragEnter)
+      window.removeEventListener('dragover', onDragOver)
+      window.removeEventListener('dragleave', onDragLeave)
+      window.removeEventListener('drop', onDrop)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [isStandalonePreview])
+
+  useEffect(() => {
+    if (isStandalonePreview) return
+    const blockSpaceOutsideShow = (e: KeyboardEvent) => {
+      if (tabRef.current === 'show') return
+      if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+      if (e.code !== 'Space' && e.key !== ' ') return
+      if (isTextEntryElement(e.target) || isTextEntryElement(document.activeElement)) return
+      e.preventDefault()
+      e.stopPropagation()
+      e.stopImmediatePropagation()
+      if (e.type === 'keydown' && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+        document.activeElement.blur()
+      }
+    }
+    window.addEventListener('keydown', blockSpaceOutsideShow, { capture: true })
+    window.addEventListener('keyup', blockSpaceOutsideShow, { capture: true })
+    return () => {
+      window.removeEventListener('keydown', blockSpaceOutsideShow, { capture: true })
+      window.removeEventListener('keyup', blockSpaceOutsideShow, { capture: true })
+    }
+  }, [isStandalonePreview])
+
   // Initial load + Event subscriptions
   useEffect(() => {
     if (!hasBridge()) return
@@ -333,6 +489,15 @@ export function App() {
         setSelectedIds((prev) => (sameList(prev, incoming) ? prev : incoming))
         if (sync.stageId !== undefined) setStageId((prev) => (prev === sync.stageId ? prev : sync.stageId))
       }),
+      ...(!isStandalonePreview
+        ? [
+            AppEvents.onFileDrop((ev) => {
+              fileDragDepthRef.current = 0
+              setFileDragOver(false)
+              handleDroppedFilesRef.current(ev?.paths ?? [])
+            }),
+          ]
+        : []),
     ]
     return () => offs.forEach((off) => off())
   }, [isStandalonePreview])
@@ -622,6 +787,7 @@ export function App() {
               renderMode={renderMode}
               onRenderModeChange={setRenderMode}
               playback={playback}
+              importedProjectSignal={importedProjectSignal}
               onDetachPreview={() => void WindowAPI.openPreviewWindow()}
               cameraPresetSignal={cameraSignal}
               onCameraPreset={(p) =>
@@ -674,6 +840,16 @@ export function App() {
           <WorkspaceSkeleton kind={tab} leaving={leavingSkeletonTab === tab} />
         )}
       </main>
+
+      {fileDragOver && (
+        <div className="mk-file-drop-overlay" aria-hidden="true">
+          <div className="mk-file-drop-card">
+            <Upload size={26} strokeWidth={1.6} />
+            <div className="mk-file-drop-title">松手导入演出工程</div>
+            <div className="mk-file-drop-sub">.mkpack / .json</div>
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div

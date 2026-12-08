@@ -154,10 +154,201 @@ function easeProgress(t: number, mode: string): number {
   return t
 }
 
+export type CuePatchKey = keyof CuePatch
+
+export const KEYFRAME_HIT_TOLERANCE_MS = 40
+
+const KEYFRAME_ELEMENT_GROUPS: readonly { keys: readonly CuePatchKey[]; label: string }[] = [
+  { keys: ['enabled'], label: '开关' },
+  { keys: ['intensity'], label: '亮度' },
+  { keys: ['laserSheet'], label: '激光模式' },
+  { keys: ['colorMode'], label: '颜色模式' },
+  { keys: ['color'], label: '颜色' },
+  { keys: ['hsvSpeed'], label: '渐变速度' },
+  { keys: ['phase'], label: '相位' },
+  { keys: ['saturation'], label: '饱和度' },
+  { keys: ['value'], label: '明度' },
+  { keys: ['movement'], label: '运动' },
+  { keys: ['pan'], label: '水平角' },
+  { keys: ['tilt'], label: '俯仰角' },
+  { keys: ['amplitude'], label: '摆幅' },
+  { keys: ['freq'], label: '摆速' },
+  { keys: ['rotateSpeed'], label: '转速' },
+  { keys: ['length'], label: '长度' },
+  { keys: ['angle'], label: '扩散角' },
+  { keys: ['beamCount'], label: '光束数' },
+  { keys: ['fanAngle'], label: '扇角' },
+  { keys: ['fanRoll'], label: '扇面旋转' },
+  { keys: ['thickness'], label: '线宽' },
+  { keys: ['followTarget'], label: '玩家跟随' },
+  { keys: ['strobe', 'breathe', 'flow'], label: '亮度模式' },
+  { keys: ['breathePeriod'], label: '呼吸周期' },
+  { keys: ['strobeTicks'], label: '频闪周期' },
+  { keys: ['flowDirection'], label: '流动方向' },
+  { keys: ['flowSpeed'], label: '流动速度' },
+  { keys: ['flowWidth'], label: '亮段长度' },
+  { keys: ['flowGap'], label: '暗段间隔' },
+]
+
+export function patchHasAnyKey(patch?: CuePatch): boolean {
+  if (!patch) return false
+  for (const k of Object.keys(patch) as CuePatchKey[]) {
+    if (patch[k] !== undefined) return true
+  }
+  return false
+}
+
+export function patchHasKeys(patch: CuePatch | undefined, keys: readonly CuePatchKey[]): boolean {
+  if (!patch || keys.length === 0) return false
+  return keys.some((k) => patch[k] !== undefined)
+}
+
+export function pickPatchKeys(patch: CuePatch, keys: readonly CuePatchKey[]): CuePatch {
+  const out: CuePatch = {}
+  for (const k of keys) {
+    if (patch[k] !== undefined) {
+      ;(out as Record<string, unknown>)[k] = patch[k]
+    }
+  }
+  return out
+}
+
+export function omitPatchKeys(patch: CuePatch | undefined, keys: readonly CuePatchKey[]): CuePatch {
+  if (!patch) return {}
+  const rm = new Set<string>(keys)
+  const out: CuePatch = {}
+  for (const k of Object.keys(patch) as CuePatchKey[]) {
+    if (!rm.has(k) && patch[k] !== undefined) {
+      ;(out as Record<string, unknown>)[k] = patch[k]
+    }
+  }
+  return out
+}
+
+export function mergePatchFields(base: CuePatch | undefined, incoming: CuePatch | undefined): CuePatch {
+  const out: CuePatch = base ? { ...base } : {}
+  if (!incoming) return out
+  for (const k of Object.keys(incoming) as CuePatchKey[]) {
+    if (incoming[k] !== undefined) {
+      ;(out as Record<string, unknown>)[k] = incoming[k]
+    }
+  }
+  return out
+}
+
+export function collectAnimatedPatchKeys(keyframes: ClipKeyframe[] | undefined): Set<CuePatchKey> {
+  const out = new Set<CuePatchKey>()
+  if (!keyframes) return out
+  for (const kf of keyframes) {
+    if (!kf.patch) continue
+    for (const k of Object.keys(kf.patch) as CuePatchKey[]) {
+      if (kf.patch[k] !== undefined) out.add(k)
+    }
+  }
+  return out
+}
+
+export function mergeKeyframesAtSameFrame(
+  keyframes: ClipKeyframe[] | undefined,
+  toleranceMs = 0,
+  preferredId?: string,
+): ClipKeyframe[] {
+  const sorted = sortKeyframes(keyframes)
+  if (sorted.length === 0) return []
+  const merged: ClipKeyframe[] = []
+  for (const kf of sorted) {
+    if (!patchHasAnyKey(kf.patch)) continue
+    const prev = merged[merged.length - 1]
+    if (prev && Math.abs(kf.offsetMs - prev.offsetMs) <= toleranceMs) {
+      const kfWins = preferredId ? kf.id === preferredId : true
+      const prevWins = preferredId ? prev.id === preferredId : false
+      if (prevWins && !kfWins) {
+        merged[merged.length - 1] = {
+          ...prev,
+          patch: mergePatchFields(kf.patch, prev.patch),
+        }
+      } else {
+        merged[merged.length - 1] = {
+          ...prev,
+          easing: kf.easing ?? prev.easing,
+          patch: mergePatchFields(prev.patch, kf.patch),
+        }
+      }
+    } else {
+      merged.push({
+        ...kf,
+        patch: kf.patch ? cloneCuePatch(kf.patch) : undefined,
+      })
+    }
+  }
+  return merged
+}
+
+export function summarizeKeyframeElements(patch?: CuePatch): string {
+  if (!patch) return '空关键帧'
+  const labels: string[] = []
+  for (const g of KEYFRAME_ELEMENT_GROUPS) {
+    if (g.keys.some((k) => patch[k] !== undefined)) {
+      labels.push(g.label)
+    }
+  }
+  if (labels.length === 0) return '空关键帧'
+  if (labels.length >= 16) return '全部参数'
+  if (labels.length <= 4) return labels.join('、')
+  return `${labels.slice(0, 3).join('、')} 等 ${labels.length} 项`
+}
+
 export function sortKeyframes(keyframes: ClipKeyframe[] | undefined): ClipKeyframe[] {
   if (!keyframes || keyframes.length === 0) return []
   return [...keyframes].sort((a, b) => a.offsetMs - b.offsetMs)
 }
+
+function evalChannel<T>(
+  cur: T,
+  kfs: ClipKeyframe[],
+  localMs: number,
+  defaultEasing: string,
+  getter: (p: CuePatch) => T | undefined,
+  interp: (a: T, b: T, t: number) => T,
+): T {
+  let firstVal: T | undefined
+  let prevVal: T | undefined
+  let prevMs = 0
+  let prevEasing = ''
+  let nextVal: T | undefined
+  let nextMs = 0
+
+  for (let i = 0; i < kfs.length; i++) {
+    const kf = kfs[i]
+    const v = kf.patch ? getter(kf.patch) : undefined
+    if (v === undefined) continue
+    if (firstVal === undefined) {
+      firstVal = v
+    }
+    if (kf.offsetMs <= localMs) {
+      prevVal = v
+      prevMs = kf.offsetMs
+      prevEasing = kf.easing ?? ''
+    } else {
+      nextVal = v
+      nextMs = kf.offsetMs
+      break
+    }
+  }
+
+  if (firstVal === undefined) return cur
+  if (prevVal === undefined) return firstVal
+  if (nextVal === undefined) return prevVal
+  const span = nextMs - prevMs
+  if (span <= 0) return nextVal
+  const segT = (localMs - prevMs) / span
+  const t = easeProgress(segT, prevEasing || defaultEasing)
+  return interp(prevVal, nextVal, t)
+}
+
+const interpBool = (a: boolean, b: boolean, t: number): boolean => (t >= 1 ? b : t < 0.5 ? a : b)
+const interpStr = (a: string, b: string, t: number): string => (t >= 0.5 ? b : a)
+const interpInt = (a: number, b: number, t: number): number => Math.round(lerp(a, b, t))
 
 function applyClipAt(
   base: LightingState,
@@ -165,31 +356,70 @@ function applyClipAt(
   localMs: number,
   rawT: number,
 ): LightingState {
+  const out = applyCuePatch(base, clip.startPatch, clip.endPatch, rawT, clip.easing)
   const kfs = sortKeyframes(clip.keyframes)
   if (kfs.length === 0) {
-    return applyCuePatch(base, clip.startPatch, clip.endPatch, rawT, clip.easing)
+    return out
   }
-  if (kfs.length === 1 || localMs <= kfs[0].offsetMs) {
-    return applyCuePatch(base, kfs[0].patch, kfs[0].patch, 1, 'linear')
+  const defEasing = clip.easing || 'easeInOut'
+  return {
+    ...out,
+    enabled: evalChannel(out.enabled, kfs, localMs, defEasing, (p) => p.enabled, interpBool),
+    color: evalChannel(out.color, kfs, localMs, defEasing, (p) => p.color, lerpColor),
+    intensity: evalChannel(out.intensity, kfs, localMs, defEasing, (p) => p.intensity, lerp),
+    pan: evalChannel(out.pan, kfs, localMs, defEasing, (p) => p.pan, lerpAngle),
+    tilt: evalChannel(out.tilt, kfs, localMs, defEasing, (p) => p.tilt, lerp),
+    angle: evalChannel(out.angle, kfs, localMs, defEasing, (p) => p.angle, lerp),
+    length: evalChannel(out.length, kfs, localMs, defEasing, (p) => p.length, lerp),
+    beamCount: evalChannel(out.beamCount, kfs, localMs, defEasing, (p) => p.beamCount, interpInt),
+    fanAngle: evalChannel(out.fanAngle, kfs, localMs, defEasing, (p) => p.fanAngle, lerp),
+    fanRoll: evalChannel(out.fanRoll, kfs, localMs, defEasing, (p) => p.fanRoll, lerp),
+    thickness: evalChannel(out.thickness, kfs, localMs, defEasing, (p) => p.thickness, lerp),
+    laserSheet: evalChannel(out.laserSheet, kfs, localMs, defEasing, (p) => p.laserSheet, interpBool),
+    followTarget: evalChannel(
+      out.followTarget ?? '',
+      kfs,
+      localMs,
+      defEasing,
+      (p) => p.followTarget,
+      interpStr,
+    ),
+    effect: {
+      ...out.effect,
+      movement: evalChannel(out.effect.movement, kfs, localMs, defEasing, (p) => p.movement, interpStr),
+      amplitude: evalChannel(out.effect.amplitude, kfs, localMs, defEasing, (p) => p.amplitude, lerp),
+      freq: evalChannel(out.effect.freq, kfs, localMs, defEasing, (p) => p.freq, lerp),
+      rotateSpeed: evalChannel(out.effect.rotateSpeed, kfs, localMs, defEasing, (p) => p.rotateSpeed, lerp),
+      colorMode: evalChannel(out.effect.colorMode, kfs, localMs, defEasing, (p) => p.colorMode, interpStr),
+      hsvSpeed: evalChannel(out.effect.hsvSpeed, kfs, localMs, defEasing, (p) => p.hsvSpeed, lerp),
+      phase: evalChannel(out.effect.phase, kfs, localMs, defEasing, (p) => p.phase, lerp),
+      saturation: evalChannel(out.effect.saturation, kfs, localMs, defEasing, (p) => p.saturation, lerp),
+      value: evalChannel(out.effect.value, kfs, localMs, defEasing, (p) => p.value, lerp),
+      strobe: evalChannel(out.effect.strobe, kfs, localMs, defEasing, (p) => p.strobe, interpBool),
+      strobeTicks: evalChannel(out.effect.strobeTicks, kfs, localMs, defEasing, (p) => p.strobeTicks, interpInt),
+      breathe: evalChannel(out.effect.breathe, kfs, localMs, defEasing, (p) => p.breathe, interpBool),
+      breathePeriod: evalChannel(
+        out.effect.breathePeriod,
+        kfs,
+        localMs,
+        defEasing,
+        (p) => p.breathePeriod,
+        lerp,
+      ),
+      flow: evalChannel(out.effect.flow, kfs, localMs, defEasing, (p) => p.flow, interpBool),
+      flowDirection: evalChannel(
+        out.effect.flowDirection,
+        kfs,
+        localMs,
+        defEasing,
+        (p) => p.flowDirection,
+        interpStr,
+      ),
+      flowSpeed: evalChannel(out.effect.flowSpeed, kfs, localMs, defEasing, (p) => p.flowSpeed, lerp),
+      flowWidth: evalChannel(out.effect.flowWidth, kfs, localMs, defEasing, (p) => p.flowWidth, lerp),
+      flowGap: evalChannel(out.effect.flowGap, kfs, localMs, defEasing, (p) => p.flowGap, lerp),
+    },
   }
-  const last = kfs[kfs.length - 1]
-  if (localMs >= last.offsetMs) {
-    return applyCuePatch(base, last.patch, last.patch, 1, 'linear')
-  }
-  for (let i = 0; i < kfs.length - 1; i++) {
-    const a = kfs[i]
-    const b = kfs[i + 1]
-    if (localMs >= a.offsetMs && localMs <= b.offsetMs) {
-      const span = b.offsetMs - a.offsetMs
-      if (span <= 0) {
-        return applyCuePatch(base, b.patch, b.patch, 1, 'linear')
-      }
-      const segT = (localMs - a.offsetMs) / span
-      const mode = a.easing ?? clip.easing ?? 'easeInOut'
-      return applyCuePatch(base, a.patch, b.patch, segT, mode)
-    }
-  }
-  return applyCuePatch(base, last.patch, last.patch, 1, 'linear')
 }
 
 export function evaluateClipPatchAt(clip: TimelineClip, localMs: number): CuePatch {

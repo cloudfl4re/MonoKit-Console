@@ -40,15 +40,25 @@ import {
 import { liveFrameBus } from '../engine/liveFrameBus'
 import {
   cloneCuePatch,
+  collectAnimatedPatchKeys,
   createDefaultDraftPatch,
   cuePatchFromLightingState,
   evaluateClipPatchAt,
   evaluateShowProjectAt,
   evaluateStagingDraft,
   isAutoSummaryLabel,
+  KEYFRAME_HIT_TOLERANCE_MS,
   makeBlackoutBaseState,
+  mergeKeyframesAtSameFrame,
+  mergePatchFields,
+  omitPatchKeys,
+  patchHasAnyKey,
+  patchHasKeys,
+  pickPatchKeys,
   sortKeyframes,
+  summarizeKeyframeElements,
   summarizePatchLabel,
+  type CuePatchKey,
   type ShowFixtureItem,
 } from '../engine/showEvaluator'
 import type { CameraPreset, RenderMode } from '../engine/stageRenderer'
@@ -68,7 +78,7 @@ import type {
   TimelineMarker,
   TimelineTrack,
 } from '../types/monokit'
-import { ShowStagingPanel } from './ShowStagingPanel'
+import { ShowStagingPanel, type ElementKeyframeControls } from './ShowStagingPanel'
 import { ViewportPanel } from './ViewportPanel'
 
 interface ShowWorkspaceProps {
@@ -87,6 +97,7 @@ interface ShowWorkspaceProps {
   renderMode: RenderMode
   onRenderModeChange: (m: RenderMode) => void
   playback: PlaybackState | null
+  importedProjectSignal?: { project: ShowProject; seq: number } | null
   onDetachPreview: () => void
   cameraPresetSignal?: { preset: CameraPreset; seq: number }
   onCameraPreset?: (p: CameraPreset) => void
@@ -217,6 +228,23 @@ function formatMs(ms: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(frac).padStart(2, '0')}`
 }
 
+function isTextEntryElement(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false
+  if (el.isContentEditable || el.tagName === 'TEXTAREA') return true
+  if (el.tagName === 'INPUT') {
+    const type = ((el as HTMLInputElement).type || 'text').toLowerCase()
+    return (
+      type === 'text' ||
+      type === 'search' ||
+      type === 'url' ||
+      type === 'email' ||
+      type === 'password' ||
+      type === 'tel'
+    )
+  }
+  return false
+}
+
 export const ShowWorkspace = memo(function ShowWorkspace({
   active = true,
   onViewportReady,
@@ -233,6 +261,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   renderMode,
   onRenderModeChange,
   playback,
+  importedProjectSignal,
   onDetachPreview,
   cameraPresetSignal,
   onCameraPreset,
@@ -298,6 +327,9 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   const handleBeatAddShortcutRef = useRef<() => void>(() => {})
   const handleMarkerShortcutRef = useRef<(color: 'default' | 'alt') => void>(() => {})
   const handleJumpShortcutRef = useRef<(dir: -1 | 1) => void>(() => {})
+  const appliedImportSeqRef = useRef<number>(0)
+  const hasExplicitProjectRef = useRef<boolean>(Boolean(importedProjectSignal))
+  const toggleElementKeyframeRef = useRef<(clipId: string, keys: readonly CuePatchKey[]) => void>(() => {})
   const [audioMuted, setAudioMuted] = useState(false)
   const audioVolume = project.audio?.volume ?? 1
   const [stagingDragMeta, setStagingDragMeta] = useState<StagingDragMeta | null>(null)
@@ -638,7 +670,13 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     try {
       const list = await ShowAPI.listProjects()
       setProjects(list ?? [])
-      if (autoSelectFirst && list && list.length > 0 && projectRef.current.clips.length === 0) {
+      if (
+        autoSelectFirst &&
+        !hasExplicitProjectRef.current &&
+        list &&
+        list.length > 0 &&
+        projectRef.current.clips.length === 0
+      ) {
         setProject(list[0])
         syncProjectLive(list[0])
       }
@@ -648,7 +686,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }
 
   useEffect(() => {
-    void refreshProjects(true)
+    void refreshProjects(!importedProjectSignal)
   }, [])
 
   // Decode waveform whenever audio mediaKey changes
@@ -1908,11 +1946,12 @@ export const ShowWorkspace = memo(function ShowWorkspace({
                     startMs: nextStart,
                     durationMs: nextDur,
                     keyframes: c.keyframes
-                      ? sortKeyframes(
+                      ? mergeKeyframesAtSameFrame(
                           c.keyframes.map((k) => ({
                             ...k,
                             offsetMs: Math.max(0, Math.min(nextDur, k.offsetMs - deltaStart)),
                           })),
+                          0,
                         )
                       : undefined,
                   },
@@ -1943,11 +1982,12 @@ export const ShowWorkspace = memo(function ShowWorkspace({
                   ...c,
                   durationMs: nextDur,
                   keyframes: c.keyframes
-                    ? sortKeyframes(
+                    ? mergeKeyframesAtSameFrame(
                         c.keyframes.map((k) => ({
                           ...k,
                           offsetMs: Math.min(nextDur, k.offsetMs),
                         })),
+                        0,
                       )
                     : undefined,
                 },
@@ -1988,22 +2028,33 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           }
           if (dkf.lastOffsetMs !== dkf.originOffsetMs) {
             pushHistory()
+            let updatedClip: TimelineClip | null = null
             const nextProj: ShowProject = {
               ...projectRef.current,
               clips: projectRef.current.clips.map((c) => {
                 if (c.id !== dkf.clipId || !c.keyframes) return c
-                return {
-                  ...c,
-                  keyframes: sortKeyframes(
-                    c.keyframes.map((k) =>
-                      k.id === dkf.kfId ? { ...k, offsetMs: dkf.lastOffsetMs } : k,
-                    ),
+                const merged = mergeKeyframesAtSameFrame(
+                  c.keyframes.map((k) =>
+                    k.id === dkf.kfId ? { ...k, offsetMs: dkf.lastOffsetMs } : k,
                   ),
+                  KEYFRAME_HIT_TOLERANCE_MS,
+                  dkf.kfId,
+                )
+                updatedClip = {
+                  ...c,
+                  keyframes: merged.length > 0 ? merged : undefined,
                 }
+                return updatedClip
               }),
             }
+            projectRef.current = nextProj
             setProject(nextProj)
             syncProjectLive(nextProj)
+            if (updatedClip) {
+              const evaluated = evaluateClipPatchAt(updatedClip, dkf.lastOffsetMs)
+              draftRef.current = evaluated
+              setDraft(evaluated)
+            }
           }
           seekToMs(dkf.clipStartMs + dkf.lastOffsetMs, true)
         }
@@ -2150,14 +2201,22 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }, [kfEditClipId, selectedClip])
 
   useEffect(() => {
-    if (!kfEditClipId) return
-    const clip = projectRef.current.clips.find((c) => c.id === kfEditClipId && c.kind === 'patch')
-    if (!clip) return
-    const localMs = Math.max(0, Math.min(clip.durationMs, Math.round((playheadMs - clip.startMs) / 10) * 10))
-    const evaluated = evaluateClipPatchAt(clip, localMs)
+    const targetClip =
+      (kfEditClipId
+        ? projectRef.current.clips.find((c) => c.id === kfEditClipId && c.kind === 'patch')
+        : null) ??
+      (selectedClip && selectedClip.kind === 'patch' && (selectedClip.keyframes?.length ?? 0) > 0
+        ? selectedClip
+        : null)
+    if (!targetClip) return
+    const localMs = Math.max(
+      0,
+      Math.min(targetClip.durationMs, Math.round((playheadMs - targetClip.startMs) / 10) * 10),
+    )
+    const evaluated = evaluateClipPatchAt(targetClip, localMs)
     draftRef.current = evaluated
     setDraft(evaluated)
-  }, [kfEditClipId, playheadMs])
+  }, [kfEditClipId, selectedClip?.id, playheadMs])
 
   const timelineWidth = Math.max(760, Math.ceil((project.durationMs / 1000) * pxPerSec) + 240)
 
@@ -2327,10 +2386,16 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     const firstDur = relMs
     const secondDur = clip.durationMs - relMs
     const kfs = sortKeyframes(clip.keyframes)
-    const leftKfs = kfs.filter((k) => k.offsetMs <= relMs).map((k) => ({ ...k }))
+    const leftKfs = kfs
+      .filter((k) => k.offsetMs <= relMs)
+      .map((k) => ({ ...k, patch: k.patch ? cloneCuePatch(k.patch) : undefined }))
     const rightKfs = kfs
       .filter((k) => k.offsetMs >= relMs)
-      .map((k) => ({ ...k, offsetMs: k.offsetMs - relMs }))
+      .map((k) => ({
+        ...k,
+        offsetMs: k.offsetMs - relMs,
+        patch: k.patch ? cloneCuePatch(k.patch) : undefined,
+      }))
     const leftClip: TimelineClip = {
       ...cloneClip(clip),
       durationMs: firstDur,
@@ -2353,6 +2418,32 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     syncProjectLive(nextProj)
     onToast('已拆分切片')
   }
+
+  useEffect(() => {
+    if (!active) return
+    const onSpaceCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+      if (e.code !== 'Space' && e.key !== ' ') return
+      if (isTextEntryElement(e.target) || isTextEntryElement(document.activeElement)) return
+      e.preventDefault()
+      e.stopPropagation()
+      e.stopImmediatePropagation()
+      if (e.type === 'keydown') {
+        if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+          document.activeElement.blur()
+        }
+        if (!e.repeat) {
+          handleTogglePlayRef.current()
+        }
+      }
+    }
+    window.addEventListener('keydown', onSpaceCapture, { capture: true })
+    window.addEventListener('keyup', onSpaceCapture, { capture: true })
+    return () => {
+      window.removeEventListener('keydown', onSpaceCapture, { capture: true })
+      window.removeEventListener('keyup', onSpaceCapture, { capture: true })
+    }
+  }, [active])
 
   useEffect(() => {
     if (!active) return
@@ -2398,13 +2489,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       ) {
         return
       }
-      if (e.code === 'Space' && !mod && !e.altKey) {
-        e.preventDefault()
-        if (target && target.tagName === 'BUTTON') {
-          target.blur()
-        }
-        handleTogglePlayRef.current()
-      } else if (mod && key === 'z' && !e.shiftKey) {
+      if (mod && key === 'z' && !e.shiftKey) {
         e.preventDefault()
         undo()
       } else if (mod && (key === 'x' || key === 'y' || (key === 'z' && e.shiftKey))) {
@@ -2471,7 +2556,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       startMs,
       durationMs,
       staggerTicks,
-      easing: 'step',
+      easing: 'easeInOut',
       locked: true,
       targetIds: frozenIds,
       startPatch: frozenPatch,
@@ -2524,7 +2609,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       startMs,
       durationMs,
       staggerTicks,
-      easing: 'step',
+      easing: 'easeInOut',
       locked: true,
       targetIds: frozenIds,
       startPatch: frozenPatch,
@@ -2717,45 +2802,130 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     scheduleAutoSaveProject(nextProj)
   }
 
-  const upsertClipKeyframe = (clipId: string, rawOffsetMs: number, patch: CuePatch) => {
-    const offsetMs = Math.max(
-      0,
-      Math.min(
-        projectRef.current.clips.find((x) => x.id === clipId)?.durationMs ?? 0,
-        Math.round(rawOffsetMs / 10) * 10,
-      ),
-    )
+  const upsertClipKeyframeFields = (
+    clipId: string,
+    rawOffsetMs: number,
+    partialPatch: CuePatch,
+    recordHistory = false,
+  ) => {
+    if (!patchHasAnyKey(partialPatch)) return
+    const targetClip = projectRef.current.clips.find((x) => x.id === clipId)
+    if (!targetClip) return
+    if (recordHistory) {
+      const nowPerf = performance.now()
+      if (
+        lastAutoSaveHistoryRef.current.clipId !== clipId ||
+        nowPerf - lastAutoSaveHistoryRef.current.at > 600
+      ) {
+        pushHistory()
+        lastAutoSaveHistoryRef.current = { clipId, at: nowPerf }
+      }
+    }
+    const offsetMs = Math.max(0, Math.min(targetClip.durationMs, Math.round(rawOffsetMs / 10) * 10))
     const nextProj: ShowProject = {
       ...projectRef.current,
       clips: projectRef.current.clips.map((c) => {
         if (c.id !== clipId) return c
-        const existing = sortKeyframes(c.keyframes)
-        if (existing.length === 0 && offsetMs > 0 && c.startPatch) {
-          existing.push({
-            id: `kf-${Date.now()}-0`,
-            offsetMs: 0,
-            easing: c.easing || 'easeInOut',
-            patch: cloneCuePatch(c.startPatch),
-          })
-        }
-        const hitIdx = existing.findIndex((k) => Math.abs(k.offsetMs - offsetMs) <= 40)
-        const nextPatch = cloneCuePatch(patch)
+        const existing = sortKeyframes(c.keyframes).map((k) => ({
+          ...k,
+          patch: k.patch ? cloneCuePatch(k.patch) : undefined,
+        }))
+        const hitIdx = existing.findIndex((k) => Math.abs(k.offsetMs - offsetMs) <= KEYFRAME_HIT_TOLERANCE_MS)
         if (hitIdx >= 0) {
-          existing[hitIdx] = { ...existing[hitIdx], offsetMs, patch: nextPatch }
+          existing[hitIdx] = {
+            ...existing[hitIdx],
+            patch: mergePatchFields(existing[hitIdx].patch, partialPatch),
+          }
         } else {
           existing.push({
             id: `kf-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
             offsetMs,
             easing: c.easing || 'easeInOut',
-            patch: nextPatch,
+            patch: cloneCuePatch(partialPatch),
           })
         }
-        return { ...c, keyframes: sortKeyframes(existing) }
+        return { ...c, keyframes: mergeKeyframesAtSameFrame(existing, 0) }
       }),
     }
+    projectRef.current = nextProj
     setProject(nextProj)
     scheduleAutoSaveProject(nextProj)
   }
+
+  const upsertClipKeyframe = (clipId: string, rawOffsetMs: number, patch: CuePatch) => {
+    upsertClipKeyframeFields(clipId, rawOffsetMs, patch, false)
+  }
+
+  const toggleClipElementKeyframe = (clipId: string, keys: readonly CuePatchKey[]) => {
+    const clip = projectRef.current.clips.find((c) => c.id === clipId && c.kind === 'patch')
+    if (!clip || keys.length === 0) return
+    const clampedLocal = Math.max(
+      0,
+      Math.min(clip.durationMs, Math.round((playheadRef.current - clip.startMs) / 10) * 10),
+    )
+    if (playheadRef.current < clip.startMs || playheadRef.current > clip.startMs + clip.durationMs) {
+      seekToMs(clip.startMs + clampedLocal, true)
+    }
+    const sorted = sortKeyframes(clip.keyframes)
+    const hitIdx = sorted.findIndex((k) => Math.abs(k.offsetMs - clampedLocal) <= KEYFRAME_HIT_TOLERANCE_MS)
+    const removing = hitIdx >= 0 && patchHasKeys(sorted[hitIdx].patch, keys)
+    pushHistory()
+
+    let updatedClip: TimelineClip = clip
+    const nextProj: ShowProject = {
+      ...projectRef.current,
+      clips: projectRef.current.clips.map((c) => {
+        if (c.id !== clip.id) return c
+        const existing = sortKeyframes(c.keyframes).map((k) => ({
+          ...k,
+          patch: k.patch ? cloneCuePatch(k.patch) : undefined,
+        }))
+        const idx = existing.findIndex((k) => Math.abs(k.offsetMs - clampedLocal) <= KEYFRAME_HIT_TOLERANCE_MS)
+        if (idx >= 0 && patchHasKeys(existing[idx].patch, keys)) {
+          const remaining = omitPatchKeys(existing[idx].patch, keys)
+          if (patchHasAnyKey(remaining)) {
+            existing[idx] = { ...existing[idx], patch: remaining }
+          } else {
+            existing.splice(idx, 1)
+          }
+        } else {
+          const evaluated = evaluateClipPatchAt(c, clampedLocal)
+          const mergedSource = normalizePatchForTargets(
+            { ...evaluated, ...draftRef.current },
+            c.targetIds ?? [],
+          )
+          const partial = pickPatchKeys(mergedSource, keys)
+          if (idx >= 0) {
+            existing[idx] = {
+              ...existing[idx],
+              patch: mergePatchFields(existing[idx].patch, partial),
+            }
+          } else {
+            existing.push({
+              id: `kf-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+              offsetMs: clampedLocal,
+              easing: c.easing || 'easeInOut',
+              patch: partial,
+            })
+          }
+        }
+        const merged = mergeKeyframesAtSameFrame(existing, 0)
+        updatedClip = { ...c, keyframes: merged.length > 0 ? merged : undefined }
+        return updatedClip
+      }),
+    }
+    projectRef.current = nextProj
+    setProject(nextProj)
+    if (removing) {
+      const evaluated = evaluateClipPatchAt(updatedClip, clampedLocal)
+      draftRef.current = evaluated
+      setDraft(evaluated)
+    }
+    if (!playback?.playing) setPreviewMode('timeline')
+    syncProjectLive(nextProj)
+    scheduleAutoSaveProject(nextProj)
+  }
+  toggleElementKeyframeRef.current = toggleClipElementKeyframe
 
   const handleToggleKeyframeAtPlayhead = (clip: TimelineClip) => {
     const clampedLocal = Math.max(
@@ -2763,19 +2933,26 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       Math.min(clip.durationMs, Math.round((playheadRef.current - clip.startMs) / 10) * 10),
     )
     const sorted = sortKeyframes(clip.keyframes)
-    const hit = sorted.find((k) => Math.abs(k.offsetMs - clampedLocal) <= 40)
+    const hit = sorted.find((k) => Math.abs(k.offsetMs - clampedLocal) <= KEYFRAME_HIT_TOLERANCE_MS)
     pushHistory()
     if (hit) {
+      let updatedClip: TimelineClip = clip
       const nextProj: ShowProject = {
         ...projectRef.current,
         clips: projectRef.current.clips.map((c) => {
           if (c.id !== clip.id) return c
           const next = (c.keyframes ?? []).filter((k) => k.id !== hit.id)
-          return { ...c, keyframes: next.length > 0 ? sortKeyframes(next) : undefined }
+          updatedClip = { ...c, keyframes: next.length > 0 ? sortKeyframes(next) : undefined }
+          return updatedClip
         }),
       }
+      projectRef.current = nextProj
       setProject(nextProj)
+      const evaluated = evaluateClipPatchAt(updatedClip, clampedLocal)
+      draftRef.current = evaluated
+      setDraft(evaluated)
       syncProjectLive(nextProj)
+      scheduleAutoSaveProject(nextProj)
       return
     }
     if (playheadRef.current < clip.startMs || playheadRef.current > clip.startMs + clip.durationMs) {
@@ -2837,6 +3014,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
 
   const autoSaveSelectedClip = (overrides?: {
     patch?: CuePatch
+    changedPatch?: Partial<CuePatch>
     ids?: string[]
     durationMs?: number
     staggerTicks?: number
@@ -2884,27 +3062,90 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           offsetMs: Math.min(nextDur, k.offsetMs),
           patch: k.patch ? cloneCuePatch(k.patch) : undefined,
         }))
-        let nextStartPatch = c.startPatch
-        if (overrides?.patch !== undefined) {
-          const localMs = Math.max(
-            0,
-            Math.min(nextDur, Math.round((playheadRef.current - c.startMs) / 10) * 10),
-          )
-          const hitIdx = existing.findIndex((k) => Math.abs(k.offsetMs - localMs) <= 40)
-          if (hitIdx >= 0) {
-            existing[hitIdx] = { ...existing[hitIdx], patch: cloneCuePatch(frozenPatch) }
-          } else {
-            existing.push({
-              id: `kf-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-              offsetMs: localMs,
-              easing: c.easing || 'easeInOut',
-              patch: cloneCuePatch(frozenPatch),
-            })
+        let nextStartPatch = c.startPatch ? cloneCuePatch(c.startPatch) : undefined
+        let nextEndPatch = c.endPatch ? cloneCuePatch(c.endPatch) : undefined
+        if (overrides?.changedPatch !== undefined) {
+          const animatedSet = collectAnimatedPatchKeys(existing)
+          const changedKeys = Object.keys(overrides.changedPatch) as CuePatchKey[]
+          const animatedPart: CuePatch = {}
+          const staticPart: CuePatch = {}
+          for (const k of changedKeys) {
+            const val = frozenPatch[k]
+            if (val === undefined) continue
+            if (animatedSet.has(k)) {
+              ;(animatedPart as Record<string, unknown>)[k] = val
+            } else {
+              ;(staticPart as Record<string, unknown>)[k] = val
+            }
           }
-          if (localMs <= 40) {
-            nextStartPatch = frozenPatch
+          if (patchHasAnyKey(staticPart)) {
+            nextStartPatch = mergePatchFields(nextStartPatch, staticPart)
+            nextEndPatch = mergePatchFields(nextEndPatch ?? nextStartPatch, staticPart)
+          }
+          if (patchHasAnyKey(animatedPart)) {
+            const localMs = Math.max(
+              0,
+              Math.min(nextDur, Math.round((playheadRef.current - c.startMs) / 10) * 10),
+            )
+            const hitIdx = existing.findIndex(
+              (k) => Math.abs(k.offsetMs - localMs) <= KEYFRAME_HIT_TOLERANCE_MS,
+            )
+            if (hitIdx >= 0) {
+              existing[hitIdx] = {
+                ...existing[hitIdx],
+                patch: mergePatchFields(existing[hitIdx].patch, animatedPart),
+              }
+            } else {
+              existing.push({
+                id: `kf-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                offsetMs: localMs,
+                easing: c.easing || 'easeInOut',
+                patch: animatedPart,
+              })
+            }
+          }
+        } else if (overrides?.patch !== undefined) {
+          const animatedSet = collectAnimatedPatchKeys(existing)
+          const allKeys = Object.keys(frozenPatch) as CuePatchKey[]
+          const animatedPart: CuePatch = {}
+          const staticPart: CuePatch = {}
+          for (const k of allKeys) {
+            const val = frozenPatch[k]
+            if (val === undefined) continue
+            if (animatedSet.has(k)) {
+              ;(animatedPart as Record<string, unknown>)[k] = val
+            } else {
+              ;(staticPart as Record<string, unknown>)[k] = val
+            }
+          }
+          if (patchHasAnyKey(staticPart)) {
+            nextStartPatch = mergePatchFields(nextStartPatch, staticPart)
+            nextEndPatch = mergePatchFields(nextEndPatch ?? nextStartPatch, staticPart)
+          }
+          if (patchHasAnyKey(animatedPart)) {
+            const localMs = Math.max(
+              0,
+              Math.min(nextDur, Math.round((playheadRef.current - c.startMs) / 10) * 10),
+            )
+            const hitIdx = existing.findIndex(
+              (k) => Math.abs(k.offsetMs - localMs) <= KEYFRAME_HIT_TOLERANCE_MS,
+            )
+            if (hitIdx >= 0) {
+              existing[hitIdx] = {
+                ...existing[hitIdx],
+                patch: mergePatchFields(existing[hitIdx].patch, animatedPart),
+              }
+            } else {
+              existing.push({
+                id: `kf-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                offsetMs: localMs,
+                easing: c.easing || 'easeInOut',
+                patch: animatedPart,
+              })
+            }
           }
         }
+        const mergedKfs = mergeKeyframesAtSameFrame(existing, 0)
         return {
           ...c,
           label: nextLabel,
@@ -2913,7 +3154,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           targetIds: frozenIds,
           colorTag: nextColorTag,
           startPatch: nextStartPatch,
-          keyframes: sortKeyframes(existing),
+          endPatch: nextEndPatch,
+          keyframes: mergedKfs.length > 0 ? mergedKfs : undefined,
         }
       }
       return {
@@ -3261,11 +3503,12 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             startMs: nextStart,
             durationMs: nextDur,
             keyframes: c.keyframes
-              ? sortKeyframes(
+              ? mergeKeyframesAtSameFrame(
                   c.keyframes.map((k) => ({
                     ...k,
                     offsetMs: Math.min(nextDur, k.offsetMs),
                   })),
+                  0,
                 )
               : undefined,
           },
@@ -3453,6 +3696,35 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     }
   }
 
+  const applyImportedProject = async (imported: ShowProject, showToast = true) => {
+    hasExplicitProjectRef.current = true
+    beatAbortRef.current?.abort()
+    beatAbortRef.current = null
+    setBeatStatus('idle')
+    setBeatPercent(0)
+    setPartialBeats(null)
+    setRenamingProject(false)
+    setRenamingTrackId('')
+    projectRef.current = imported
+    setProject(imported)
+    setSelectedClipIds([])
+    setKfEditClipId('')
+    undoStackRef.current.length = 0
+    redoStackRef.current.length = 0
+    setHistoryMeta({ undo: 0, redo: 0 })
+    syncProjectLive(imported)
+    await refreshProjects(false)
+    if (showToast) {
+      onToast(`已导入演出：${imported.name}`)
+    }
+  }
+
+  useEffect(() => {
+    if (!importedProjectSignal || importedProjectSignal.seq === appliedImportSeqRef.current) return
+    appliedImportSeqRef.current = importedProjectSignal.seq
+    void applyImportedProject(importedProjectSignal.project, false)
+  }, [importedProjectSignal])
+
   const handleImportProject = async () => {
     if (!hasBridge()) {
       onToast('仅桌面端支持导入')
@@ -3461,23 +3733,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     try {
       const imported = await ShowAPI.importProject()
       if (!imported) return
-      beatAbortRef.current?.abort()
-      beatAbortRef.current = null
-      setBeatStatus('idle')
-      setBeatPercent(0)
-      setPartialBeats(null)
-      setRenamingProject(false)
-      setRenamingTrackId('')
-      projectRef.current = imported
-      setProject(imported)
-      setSelectedClipIds([])
-      setKfEditClipId('')
-      undoStackRef.current.length = 0
-      redoStackRef.current.length = 0
-      setHistoryMeta({ undo: 0, redo: 0 })
-      syncProjectLive(imported)
-      await refreshProjects(false)
-      onToast(`已导入演出：${imported.name}`)
+      await applyImportedProject(imported, true)
     } catch (err) {
       onToast(err instanceof Error ? err.message : '导入失败')
     }
@@ -4024,12 +4280,15 @@ export const ShowWorkspace = memo(function ShowWorkspace({
                             c.durationMs > 0
                               ? Math.max(0, Math.min(100, (kf.offsetMs / c.durationMs) * 100))
                               : 0
-                          const isAtPlayhead = Math.abs(c.startMs + kf.offsetMs - playheadMs) <= 40
+                          const isAtPlayhead =
+                            Math.abs(c.startMs + kf.offsetMs - playheadMs) <= KEYFRAME_HIT_TOLERANCE_MS
+                          const kfTitle = `${formatMs(c.startMs + kf.offsetMs)} · ${summarizeKeyframeElements(kf.patch)}`
                           return (
                             <span
                               key={kf.id}
                               className={`mk-kf-diamond ${isAtPlayhead ? 'active' : ''}`}
                               style={{ left: `${pct}%` }}
+                              title={kfTitle}
                               onMouseDown={(e) => {
                                 if (e.button !== 0) return
                                 e.stopPropagation()
@@ -4141,6 +4400,32 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     ],
   )
 
+  const elementKeyframes = useMemo<ElementKeyframeControls | null>(() => {
+    const target =
+      kfEditClip ?? (selectedClip && selectedClip.kind === 'patch' ? selectedClip : null)
+    if (!target) return null
+    const sorted = sortKeyframes(target.keyframes)
+    const localMs = Math.max(
+      0,
+      Math.min(target.durationMs, Math.round((playheadMs - target.startMs) / 10) * 10),
+    )
+    const hit = sorted.find((k) => Math.abs(k.offsetMs - localMs) <= KEYFRAME_HIT_TOLERANCE_MS)
+    const activeKeys = new Set<CuePatchKey>()
+    if (hit?.patch) {
+      for (const k of Object.keys(hit.patch) as CuePatchKey[]) {
+        if (hit.patch[k] !== undefined) activeKeys.add(k)
+      }
+    }
+    const animatedKeys = collectAnimatedPatchKeys(sorted)
+    const clipId = target.id
+    return {
+      clipId,
+      activeKeys,
+      animatedKeys,
+      onToggleElementKeyframe: (keys) => toggleElementKeyframeRef.current(clipId, keys),
+    }
+  }, [kfEditClip, selectedClip, playheadMs])
+
   return (
     <div ref={rootRef} className="mk-show-nle">
       {audioUrl && <audio ref={audioRef} src={audioUrl} preload="auto" style={{ display: 'none' }} />}
@@ -4194,6 +4479,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
               onChange={(e) => {
                 const found = projects.find((p) => p.id === e.target.value)
                 if (found) {
+                  hasExplicitProjectRef.current = true
                   beatAbortRef.current?.abort()
                   beatAbortRef.current = null
                   setBeatStatus('idle')
@@ -4234,6 +4520,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           type="button"
           className="mk-btn sm"
           onClick={() => {
+            hasExplicitProjectRef.current = true
             beatAbortRef.current?.abort()
             beatAbortRef.current = null
             setBeatStatus('idle')
@@ -4331,14 +4618,25 @@ export const ShowWorkspace = memo(function ShowWorkspace({
               if (kfEditClip) {
                 const localMs = Math.max(
                   0,
-                  Math.min(kfEditClip.durationMs, Math.round((playheadMs - kfEditClip.startMs) / 10) * 10),
+                  Math.min(
+                    kfEditClip.durationMs,
+                    Math.round((playheadRef.current - kfEditClip.startMs) / 10) * 10,
+                  ),
                 )
-                upsertClipKeyframe(kfEditClip.id, localMs, next)
+                const normalized = normalizePatchForTargets(next, kfEditClip.targetIds ?? [])
+                const changedKeys = Object.keys(patch) as CuePatchKey[]
+                const partial = pickPatchKeys(normalized, changedKeys)
+                upsertClipKeyframeFields(kfEditClip.id, localMs, partial, true)
                 if (!playback?.playing) setPreviewMode('timeline')
                 return
               }
               if (selectedClip?.kind === 'patch') {
-                autoSaveSelectedClip({ patch: next })
+                const hasKfs = (selectedClip.keyframes?.length ?? 0) > 0
+                autoSaveSelectedClip({ patch: next, changedPatch: patch })
+                if (!playback?.playing) {
+                  setPreviewMode(hasKfs ? 'timeline' : 'staging')
+                }
+                return
               }
               if (!playback?.playing) setPreviewMode('staging')
             }}
@@ -4428,6 +4726,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
                   })()
                 : null
             }
+            elementKeyframes={elementKeyframes}
             draftDurationMs={draftDurationMs}
             onDraftDurationChange={(ms) => {
               setDraftDurationMs(ms)
@@ -4530,7 +4829,10 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             defaultValue={Math.min(playheadMs, Math.max(1000, project.durationMs))}
             onInput={(e) => seekToMs(Number((e.target as HTMLInputElement).value), false, 'center')}
             onMouseUp={(e) => seekToMs(Number((e.target as HTMLInputElement).value), true, 'center')}
-            onKeyUp={(e) => seekToMs(Number((e.target as HTMLInputElement).value), true, 'center')}
+            onKeyUp={(e) => {
+              if (e.code === 'Space' || e.key === ' ') return
+              seekToMs(Number((e.target as HTMLInputElement).value), true, 'center')
+            }}
           />
 
           {project.audio?.mediaKey && (
@@ -4997,11 +5299,12 @@ export const ShowWorkspace = memo(function ShowWorkspace({
                   updateSelectedClip({
                     durationMs: nextDur,
                     keyframes: selectedClip.keyframes
-                      ? sortKeyframes(
+                      ? mergeKeyframesAtSameFrame(
                           selectedClip.keyframes.map((k) => ({
                             ...k,
                             offsetMs: Math.min(nextDur, k.offsetMs),
                           })),
+                          0,
                         )
                       : undefined,
                   })
