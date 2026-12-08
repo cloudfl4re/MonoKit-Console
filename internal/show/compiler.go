@@ -371,49 +371,571 @@ func evalAngleChannel(cur float64, kfs []ClipKeyframe, localMs int64, defaultEas
 	return lerpAngle(*prev, *next, t)
 }
 
-func applyClipAt(base protocol.LightingState, c TimelineClip, localMs int64, rawT float64) protocol.LightingState {
-	out := applyPatch(base, c.StartPatch, c.EndPatch, rawT, c.Easing)
+func evalBoolChannelOpt(kfs []ClipKeyframe, localMs int64, defaultEasing string, get func(*CuePatch) *bool) (bool, bool) {
+	var first, prev, next *bool
+	var prevMs, nextMs int64
+	var prevEasing string
+	for _, kf := range kfs {
+		if kf.Patch == nil {
+			continue
+		}
+		v := get(kf.Patch)
+		if v == nil {
+			continue
+		}
+		if first == nil {
+			first = v
+		}
+		if kf.OffsetMs <= localMs {
+			prev = v
+			prevMs = kf.OffsetMs
+			prevEasing = kf.Easing
+		} else {
+			next = v
+			nextMs = kf.OffsetMs
+			break
+		}
+	}
+	if first == nil {
+		return false, false
+	}
+	if prev == nil {
+		return *first, true
+	}
+	if next == nil {
+		return *prev, true
+	}
+	span := nextMs - prevMs
+	if span <= 0 {
+		return *next, true
+	}
+	mode := prevEasing
+	if mode == "" {
+		mode = defaultEasing
+	}
+	t := easeProgress(float64(localMs-prevMs)/float64(span), mode)
+	if t >= 1 {
+		return *next, true
+	}
+	if t < 0.5 {
+		return *prev, true
+	}
+	return *next, true
+}
+
+func evalStrChannelOpt(kfs []ClipKeyframe, localMs int64, defaultEasing string, get func(*CuePatch) *string) (string, bool) {
+	var first, prev, next *string
+	var prevMs, nextMs int64
+	var prevEasing string
+	for _, kf := range kfs {
+		if kf.Patch == nil {
+			continue
+		}
+		v := get(kf.Patch)
+		if v == nil {
+			continue
+		}
+		if first == nil {
+			first = v
+		}
+		if kf.OffsetMs <= localMs {
+			prev = v
+			prevMs = kf.OffsetMs
+			prevEasing = kf.Easing
+		} else {
+			next = v
+			nextMs = kf.OffsetMs
+			break
+		}
+	}
+	if first == nil {
+		return "", false
+	}
+	if prev == nil {
+		return *first, true
+	}
+	if next == nil {
+		return *prev, true
+	}
+	span := nextMs - prevMs
+	if span <= 0 {
+		return *next, true
+	}
+	mode := prevEasing
+	if mode == "" {
+		mode = defaultEasing
+	}
+	t := easeProgress(float64(localMs-prevMs)/float64(span), mode)
+	if t >= 0.5 {
+		return *next, true
+	}
+	return *prev, true
+}
+
+func evalFloatChannelOpt(kfs []ClipKeyframe, localMs int64, defaultEasing string, get func(*CuePatch) *float64) (float64, bool) {
+	var first, prev, next *float64
+	var prevMs, nextMs int64
+	var prevEasing string
+	for _, kf := range kfs {
+		if kf.Patch == nil {
+			continue
+		}
+		v := get(kf.Patch)
+		if v == nil {
+			continue
+		}
+		if first == nil {
+			first = v
+		}
+		if kf.OffsetMs <= localMs {
+			prev = v
+			prevMs = kf.OffsetMs
+			prevEasing = kf.Easing
+		} else {
+			next = v
+			nextMs = kf.OffsetMs
+			break
+		}
+	}
+	if first == nil {
+		return 0, false
+	}
+	if prev == nil {
+		return *first, true
+	}
+	if next == nil {
+		return *prev, true
+	}
+	span := nextMs - prevMs
+	if span <= 0 {
+		return *next, true
+	}
+	mode := prevEasing
+	if mode == "" {
+		mode = defaultEasing
+	}
+	t := easeProgress(float64(localMs-prevMs)/float64(span), mode)
+	return lerp(*prev, *next, t), true
+}
+
+func evalIntChannelOpt(kfs []ClipKeyframe, localMs int64, defaultEasing string, get func(*CuePatch) *int) (int, bool) {
+	var first, prev, next *int
+	var prevMs, nextMs int64
+	var prevEasing string
+	for _, kf := range kfs {
+		if kf.Patch == nil {
+			continue
+		}
+		v := get(kf.Patch)
+		if v == nil {
+			continue
+		}
+		if first == nil {
+			first = v
+		}
+		if kf.OffsetMs <= localMs {
+			prev = v
+			prevMs = kf.OffsetMs
+			prevEasing = kf.Easing
+		} else {
+			next = v
+			nextMs = kf.OffsetMs
+			break
+		}
+	}
+	if first == nil {
+		return 0, false
+	}
+	if prev == nil {
+		return *first, true
+	}
+	if next == nil {
+		return *prev, true
+	}
+	span := nextMs - prevMs
+	if span <= 0 {
+		return *next, true
+	}
+	mode := prevEasing
+	if mode == "" {
+		mode = defaultEasing
+	}
+	t := easeProgress(float64(localMs-prevMs)/float64(span), mode)
+	return int(math.Round(lerp(float64(*prev), float64(*next), t))), true
+}
+
+func evalColorChannelOpt(kfs []ClipKeyframe, localMs int64, defaultEasing string, get func(*CuePatch) *int) (int, bool) {
+	var first, prev, next *int
+	var prevMs, nextMs int64
+	var prevEasing string
+	for _, kf := range kfs {
+		if kf.Patch == nil {
+			continue
+		}
+		v := get(kf.Patch)
+		if v == nil {
+			continue
+		}
+		if first == nil {
+			first = v
+		}
+		if kf.OffsetMs <= localMs {
+			prev = v
+			prevMs = kf.OffsetMs
+			prevEasing = kf.Easing
+		} else {
+			next = v
+			nextMs = kf.OffsetMs
+			break
+		}
+	}
+	if first == nil {
+		return 0, false
+	}
+	if prev == nil {
+		return *first, true
+	}
+	if next == nil {
+		return *prev, true
+	}
+	span := nextMs - prevMs
+	if span <= 0 {
+		return *next, true
+	}
+	mode := prevEasing
+	if mode == "" {
+		mode = defaultEasing
+	}
+	t := easeProgress(float64(localMs-prevMs)/float64(span), mode)
+	return lerpColor(*prev, *next, t), true
+}
+
+func evalAngleChannelOpt(kfs []ClipKeyframe, localMs int64, defaultEasing string, get func(*CuePatch) *float64) (float64, bool) {
+	var first, prev, next *float64
+	var prevMs, nextMs int64
+	var prevEasing string
+	for _, kf := range kfs {
+		if kf.Patch == nil {
+			continue
+		}
+		v := get(kf.Patch)
+		if v == nil {
+			continue
+		}
+		if first == nil {
+			first = v
+		}
+		if kf.OffsetMs <= localMs {
+			prev = v
+			prevMs = kf.OffsetMs
+			prevEasing = kf.Easing
+		} else {
+			next = v
+			nextMs = kf.OffsetMs
+			break
+		}
+	}
+	if first == nil {
+		return 0, false
+	}
+	if prev == nil {
+		return *first, true
+	}
+	if next == nil {
+		return *prev, true
+	}
+	span := nextMs - prevMs
+	if span <= 0 {
+		return *next, true
+	}
+	mode := prevEasing
+	if mode == "" {
+		mode = defaultEasing
+	}
+	t := easeProgress(float64(localMs-prevMs)/float64(span), mode)
+	return lerpAngle(*prev, *next, t), true
+}
+
+type resolvedKeyframes struct {
+	mask          uint32
+	enabled       bool
+	color         int
+	intensity     float64
+	pan           float64
+	tilt          float64
+	angle         float64
+	length        float64
+	beamCount     int
+	fanAngle      float64
+	fanRoll       float64
+	thickness     float64
+	laserSheet    bool
+	followTarget  string
+	movement      string
+	amplitude     float64
+	freq          float64
+	rotateSpeed   float64
+	colorMode     string
+	hsvSpeed      float64
+	phase         float64
+	saturation    float64
+	value         float64
+	strobe        bool
+	strobeTicks   int
+	breathe       bool
+	breathePeriod float64
+	flow          bool
+	flowDirection string
+	flowSpeed     float64
+	flowWidth     float64
+	flowGap       float64
+}
+
+func resolveClipKeyframes(c TimelineClip, localMs int64) resolvedKeyframes {
+	var rk resolvedKeyframes
 	kfs := c.Keyframes
 	if len(kfs) == 0 {
-		return out
+		return rk
 	}
 	defaultEasing := c.Easing
 	if defaultEasing == "" {
 		defaultEasing = "easeInOut"
 	}
-	out.Enabled = evalBoolChannel(out.Enabled, kfs, localMs, defaultEasing, func(p *CuePatch) *bool { return p.Enabled })
-	out.Color = evalColorChannel(out.Color, kfs, localMs, defaultEasing, func(p *CuePatch) *int { return p.Color })
-	out.Intensity = evalFloatChannel(out.Intensity, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Intensity })
-	out.Pan = evalAngleChannel(out.Pan, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Pan })
-	out.Tilt = evalFloatChannel(out.Tilt, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Tilt })
-	out.Angle = evalFloatChannel(out.Angle, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Angle })
-	out.Length = evalFloatChannel(out.Length, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Length })
-	out.BeamCount = evalIntChannel(out.BeamCount, kfs, localMs, defaultEasing, func(p *CuePatch) *int { return p.BeamCount })
-	out.FanAngle = evalFloatChannel(out.FanAngle, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.FanAngle })
-	out.FanRoll = evalFloatChannel(out.FanRoll, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.FanRoll })
-	out.Thickness = evalFloatChannel(out.Thickness, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Thickness })
-	out.LaserSheet = evalBoolChannel(out.LaserSheet, kfs, localMs, defaultEasing, func(p *CuePatch) *bool { return p.LaserSheet })
-	out.FollowTarget = evalStrChannel(out.FollowTarget, kfs, localMs, defaultEasing, func(p *CuePatch) *string { return p.FollowTarget })
+	if v, ok := evalBoolChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *bool { return p.Enabled }); ok {
+		rk.mask |= 1 << 0
+		rk.enabled = v
+	}
+	if v, ok := evalColorChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *int { return p.Color }); ok {
+		rk.mask |= 1 << 1
+		rk.color = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Intensity }); ok {
+		rk.mask |= 1 << 2
+		rk.intensity = v
+	}
+	if v, ok := evalAngleChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Pan }); ok {
+		rk.mask |= 1 << 3
+		rk.pan = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Tilt }); ok {
+		rk.mask |= 1 << 4
+		rk.tilt = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Angle }); ok {
+		rk.mask |= 1 << 5
+		rk.angle = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Length }); ok {
+		rk.mask |= 1 << 6
+		rk.length = v
+	}
+	if v, ok := evalIntChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *int { return p.BeamCount }); ok {
+		rk.mask |= 1 << 7
+		rk.beamCount = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.FanAngle }); ok {
+		rk.mask |= 1 << 8
+		rk.fanAngle = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.FanRoll }); ok {
+		rk.mask |= 1 << 9
+		rk.fanRoll = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Thickness }); ok {
+		rk.mask |= 1 << 10
+		rk.thickness = v
+	}
+	if v, ok := evalBoolChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *bool { return p.LaserSheet }); ok {
+		rk.mask |= 1 << 11
+		rk.laserSheet = v
+	}
+	if v, ok := evalStrChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *string { return p.FollowTarget }); ok {
+		rk.mask |= 1 << 12
+		rk.followTarget = v
+	}
+	if v, ok := evalStrChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *string { return p.Movement }); ok {
+		rk.mask |= 1 << 13
+		rk.movement = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Amplitude }); ok {
+		rk.mask |= 1 << 14
+		rk.amplitude = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Freq }); ok {
+		rk.mask |= 1 << 15
+		rk.freq = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.RotateSpeed }); ok {
+		rk.mask |= 1 << 16
+		rk.rotateSpeed = v
+	}
+	if v, ok := evalStrChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *string { return p.ColorMode }); ok {
+		rk.mask |= 1 << 17
+		rk.colorMode = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.HsvSpeed }); ok {
+		rk.mask |= 1 << 18
+		rk.hsvSpeed = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Phase }); ok {
+		rk.mask |= 1 << 19
+		rk.phase = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Saturation }); ok {
+		rk.mask |= 1 << 20
+		rk.saturation = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Value }); ok {
+		rk.mask |= 1 << 21
+		rk.value = v
+	}
+	if v, ok := evalBoolChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *bool { return p.Strobe }); ok {
+		rk.mask |= 1 << 22
+		rk.strobe = v
+	}
+	if v, ok := evalIntChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *int { return p.StrobeTicks }); ok {
+		rk.mask |= 1 << 23
+		rk.strobeTicks = v
+	}
+	if v, ok := evalBoolChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *bool { return p.Breathe }); ok {
+		rk.mask |= 1 << 24
+		rk.breathe = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.BreathePeriod }); ok {
+		rk.mask |= 1 << 25
+		rk.breathePeriod = v
+	}
+	if v, ok := evalBoolChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *bool { return p.Flow }); ok {
+		rk.mask |= 1 << 26
+		rk.flow = v
+	}
+	if v, ok := evalStrChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *string { return p.FlowDirection }); ok {
+		rk.mask |= 1 << 27
+		rk.flowDirection = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.FlowSpeed }); ok {
+		rk.mask |= 1 << 28
+		rk.flowSpeed = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.FlowWidth }); ok {
+		rk.mask |= 1 << 29
+		rk.flowWidth = v
+	}
+	if v, ok := evalFloatChannelOpt(kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.FlowGap }); ok {
+		rk.mask |= 1 << 30
+		rk.flowGap = v
+	}
+	return rk
+}
 
-	out.Effect.Movement = evalStrChannel(out.Effect.Movement, kfs, localMs, defaultEasing, func(p *CuePatch) *string { return p.Movement })
-	out.Effect.Amplitude = evalFloatChannel(out.Effect.Amplitude, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Amplitude })
-	out.Effect.Freq = evalFloatChannel(out.Effect.Freq, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Freq })
-	out.Effect.RotateSpeed = evalFloatChannel(out.Effect.RotateSpeed, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.RotateSpeed })
-	out.Effect.ColorMode = evalStrChannel(out.Effect.ColorMode, kfs, localMs, defaultEasing, func(p *CuePatch) *string { return p.ColorMode })
-	out.Effect.HsvSpeed = evalFloatChannel(out.Effect.HsvSpeed, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.HsvSpeed })
-	out.Effect.Phase = evalFloatChannel(out.Effect.Phase, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Phase })
-	out.Effect.Saturation = evalFloatChannel(out.Effect.Saturation, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Saturation })
-	out.Effect.Value = evalFloatChannel(out.Effect.Value, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.Value })
-	out.Effect.Strobe = evalBoolChannel(out.Effect.Strobe, kfs, localMs, defaultEasing, func(p *CuePatch) *bool { return p.Strobe })
-	out.Effect.StrobeTicks = evalIntChannel(out.Effect.StrobeTicks, kfs, localMs, defaultEasing, func(p *CuePatch) *int { return p.StrobeTicks })
-	out.Effect.Breathe = evalBoolChannel(out.Effect.Breathe, kfs, localMs, defaultEasing, func(p *CuePatch) *bool { return p.Breathe })
-	out.Effect.BreathePeriod = evalFloatChannel(out.Effect.BreathePeriod, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.BreathePeriod })
-	out.Effect.Flow = evalBoolChannel(out.Effect.Flow, kfs, localMs, defaultEasing, func(p *CuePatch) *bool { return p.Flow })
-	out.Effect.FlowDirection = evalStrChannel(out.Effect.FlowDirection, kfs, localMs, defaultEasing, func(p *CuePatch) *string { return p.FlowDirection })
-	out.Effect.FlowSpeed = evalFloatChannel(out.Effect.FlowSpeed, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.FlowSpeed })
-	out.Effect.FlowWidth = evalFloatChannel(out.Effect.FlowWidth, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.FlowWidth })
-	out.Effect.FlowGap = evalFloatChannel(out.Effect.FlowGap, kfs, localMs, defaultEasing, func(p *CuePatch) *float64 { return p.FlowGap })
+func applyResolvedKeyframes(out protocol.LightingState, rk *resolvedKeyframes) protocol.LightingState {
+	m := rk.mask
+	if m == 0 {
+		return out
+	}
+	if m&(1<<0) != 0 {
+		out.Enabled = rk.enabled
+	}
+	if m&(1<<1) != 0 {
+		out.Color = rk.color
+	}
+	if m&(1<<2) != 0 {
+		out.Intensity = rk.intensity
+	}
+	if m&(1<<3) != 0 {
+		out.Pan = rk.pan
+	}
+	if m&(1<<4) != 0 {
+		out.Tilt = rk.tilt
+	}
+	if m&(1<<5) != 0 {
+		out.Angle = rk.angle
+	}
+	if m&(1<<6) != 0 {
+		out.Length = rk.length
+	}
+	if m&(1<<7) != 0 {
+		out.BeamCount = rk.beamCount
+	}
+	if m&(1<<8) != 0 {
+		out.FanAngle = rk.fanAngle
+	}
+	if m&(1<<9) != 0 {
+		out.FanRoll = rk.fanRoll
+	}
+	if m&(1<<10) != 0 {
+		out.Thickness = rk.thickness
+	}
+	if m&(1<<11) != 0 {
+		out.LaserSheet = rk.laserSheet
+	}
+	if m&(1<<12) != 0 {
+		out.FollowTarget = rk.followTarget
+	}
+	if m&(1<<13) != 0 {
+		out.Effect.Movement = rk.movement
+	}
+	if m&(1<<14) != 0 {
+		out.Effect.Amplitude = rk.amplitude
+	}
+	if m&(1<<15) != 0 {
+		out.Effect.Freq = rk.freq
+	}
+	if m&(1<<16) != 0 {
+		out.Effect.RotateSpeed = rk.rotateSpeed
+	}
+	if m&(1<<17) != 0 {
+		out.Effect.ColorMode = rk.colorMode
+	}
+	if m&(1<<18) != 0 {
+		out.Effect.HsvSpeed = rk.hsvSpeed
+	}
+	if m&(1<<19) != 0 {
+		out.Effect.Phase = rk.phase
+	}
+	if m&(1<<20) != 0 {
+		out.Effect.Saturation = rk.saturation
+	}
+	if m&(1<<21) != 0 {
+		out.Effect.Value = rk.value
+	}
+	if m&(1<<22) != 0 {
+		out.Effect.Strobe = rk.strobe
+	}
+	if m&(1<<23) != 0 {
+		out.Effect.StrobeTicks = rk.strobeTicks
+	}
+	if m&(1<<24) != 0 {
+		out.Effect.Breathe = rk.breathe
+	}
+	if m&(1<<25) != 0 {
+		out.Effect.BreathePeriod = rk.breathePeriod
+	}
+	if m&(1<<26) != 0 {
+		out.Effect.Flow = rk.flow
+	}
+	if m&(1<<27) != 0 {
+		out.Effect.FlowDirection = rk.flowDirection
+	}
+	if m&(1<<28) != 0 {
+		out.Effect.FlowSpeed = rk.flowSpeed
+	}
+	if m&(1<<29) != 0 {
+		out.Effect.FlowWidth = rk.flowWidth
+	}
+	if m&(1<<30) != 0 {
+		out.Effect.FlowGap = rk.flowGap
+	}
 	return out
+}
+
+func applyClipAt(base protocol.LightingState, c TimelineClip, localMs int64, rawT float64) protocol.LightingState {
+	out := applyPatch(base, c.StartPatch, c.EndPatch, rawT, c.Easing)
+	if len(c.Keyframes) == 0 {
+		return out
+	}
+	rk := resolveClipKeyframes(c, localMs)
+	return applyResolvedKeyframes(out, &rk)
 }
 
 func evalClipStaggerTicks(c TimelineClip, localMs int64) int {
@@ -663,6 +1185,8 @@ type PreparedShow struct {
 	MutedTrack   map[string]bool
 	TrackTargets map[string][]string
 	Clips        []TimelineClip
+	SceneClips   []TimelineClip
+	PatchBuckets [][]int
 	Initial      map[string]protocol.LightingState
 }
 
@@ -803,6 +1327,39 @@ func PrepareShow(proj ShowProject) *PreparedShow {
 		}
 	}
 
+	bucketCount := int(dur/1000) + 2
+	if bucketCount < 2 {
+		bucketCount = 2
+	}
+	patchBuckets := make([][]int, bucketCount)
+	var sceneClips []TimelineClip
+	for i, c := range clips {
+		if mutedTrack[c.TrackID] {
+			continue
+		}
+		if c.Kind == "scene" {
+			if c.SceneID != "" {
+				sceneClips = append(sceneClips, c)
+			}
+			continue
+		}
+		if c.Kind != "patch" {
+			continue
+		}
+		startSec := int(c.StartMs / 1000)
+		if startSec < 0 {
+			startSec = 0
+		}
+		endMs := c.StartMs + max64(10, c.DurationMs)
+		endSec := int(endMs / 1000)
+		if endSec >= bucketCount {
+			endSec = bucketCount - 1
+		}
+		for b := startSec; b <= endSec; b++ {
+			patchBuckets[b] = append(patchBuckets[b], i)
+		}
+	}
+
 	return &PreparedShow{
 		ProjectID:    proj.ID,
 		Name:         proj.Name,
@@ -812,6 +1369,8 @@ func PrepareShow(proj ShowProject) *PreparedShow {
 		MutedTrack:   mutedTrack,
 		TrackTargets: trackTargets,
 		Clips:        clips,
+		SceneClips:   sceneClips,
+		PatchBuckets: patchBuckets,
 		Initial:      initial,
 	}
 }
@@ -822,11 +1381,18 @@ func EvaluatePreparedAt(p *PreparedShow, tMs int64) (map[string]protocol.Lightin
 		desired[id] = st
 	}
 	groupDelays := make(map[string]int)
+	if len(p.PatchBuckets) == 0 {
+		return desired, groupDelays
+	}
+	bucketIdx := int(tMs / 1000)
+	if bucketIdx < 0 {
+		bucketIdx = 0
+	} else if bucketIdx >= len(p.PatchBuckets) {
+		bucketIdx = len(p.PatchBuckets) - 1
+	}
 
-	for _, c := range p.Clips {
-		if p.MutedTrack[c.TrackID] || c.Kind != "patch" {
-			continue
-		}
+	for _, clipIdx := range p.PatchBuckets[bucketIdx] {
+		c := p.Clips[clipIdx]
 		endMs := c.StartMs + max64(10, c.DurationMs)
 		if tMs < c.StartMs || (tMs >= endMs && !(tMs == p.DurationMs && endMs >= p.DurationMs)) {
 			continue
@@ -835,18 +1401,29 @@ func EvaluatePreparedAt(p *PreparedShow, tMs int64) (map[string]protocol.Lightin
 		if len(targets) == 0 {
 			targets = p.TrackTargets[c.TrackID]
 		}
+		if len(targets) == 0 {
+			continue
+		}
 		localMs := tMs - c.StartMs
 		rawT := 1.0
 		if c.DurationMs > 0 {
 			rawT = clampFloat(float64(localMs)/float64(c.DurationMs), 0, 1)
 		}
 		staggerTicks := evalClipStaggerTicks(c, localMs)
+		var rk resolvedKeyframes
+		hasKfs := len(c.Keyframes) > 0
+		if hasKfs {
+			rk = resolveClipKeyframes(c, localMs)
+		}
 		for idx, id := range targets {
 			base, ok := desired[id]
 			if !ok {
 				base = p.Initial[id]
 			}
-			next := applyClipAt(base, c, localMs, rawT)
+			next := applyPatch(base, c.StartPatch, c.EndPatch, rawT, c.Easing)
+			if hasKfs && rk.mask != 0 {
+				next = applyResolvedKeyframes(next, &rk)
+			}
 			kind := p.FixtureKinds[id]
 			if staggerTicks > 0 {
 				seq := idx

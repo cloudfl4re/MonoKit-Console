@@ -89,6 +89,7 @@ export const ShowAPI = {
   pause: () => bridge().call<void>('Show.Pause'),
   stop: () => bridge().call<void>('Show.Stop'),
   seek: (ms: number) => bridge().call<void>('Show.Seek', ms),
+  nudge: (deltaMs: number) => bridge().call<number>('Show.Nudge', deltaMs),
   setLiveSync: (enabled: boolean) => bridge().call<void>('Show.SetLiveSync', enabled),
   getPlayback: () => bridge().call<PlaybackState>('Show.GetPlayback'),
   pickAudio: () => bridge().call<AudioTrackMeta | null>('Show.PickAudio'),

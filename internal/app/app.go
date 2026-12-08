@@ -79,6 +79,8 @@ func Run(frontendFS fs.FS) error {
 	mygo.BindAs("Show", showSvc)
 	mygo.BindAs("Window", winSvc)
 
+	mygo.App.OnWindowCreated(installWindowMenuGuard)
+
 	mygo.App.WhenReady(func() {
 		mainWin := mygo.NewWindow(mygo.WindowOptions{
 			Title:           "MonoKit Console",

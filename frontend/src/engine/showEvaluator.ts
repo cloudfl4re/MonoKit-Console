@@ -347,80 +347,154 @@ function evalChannel<T>(
   return interp(prevVal, nextVal, t)
 }
 
+function evalChannelOpt<T>(
+  kfs: ClipKeyframe[],
+  localMs: number,
+  defaultEasing: string,
+  getter: (p: CuePatch) => T | undefined,
+  interp: (a: T, b: T, t: number) => T,
+): T | undefined {
+  let firstVal: T | undefined
+  let prevVal: T | undefined
+  let prevMs = 0
+  let prevEasing = ''
+  let nextVal: T | undefined
+  let nextMs = 0
+
+  for (let i = 0; i < kfs.length; i++) {
+    const kf = kfs[i]
+    const v = kf.patch ? getter(kf.patch) : undefined
+    if (v === undefined) continue
+    if (firstVal === undefined) {
+      firstVal = v
+    }
+    if (kf.offsetMs <= localMs) {
+      prevVal = v
+      prevMs = kf.offsetMs
+      prevEasing = kf.easing ?? ''
+    } else {
+      nextVal = v
+      nextMs = kf.offsetMs
+      break
+    }
+  }
+
+  if (firstVal === undefined) return undefined
+  if (prevVal === undefined) return firstVal
+  if (nextVal === undefined) return prevVal
+  const span = nextMs - prevMs
+  if (span <= 0) return nextVal
+  const segT = (localMs - prevMs) / span
+  const t = easeProgress(segT, prevEasing || defaultEasing)
+  return interp(prevVal, nextVal, t)
+}
+
 const interpBool = (a: boolean, b: boolean, t: number): boolean => (t >= 1 ? b : t < 0.5 ? a : b)
 const interpStr = (a: string, b: string, t: number): string => (t >= 0.5 ? b : a)
 const interpInt = (a: number, b: number, t: number): number => Math.round(lerp(a, b, t))
+
+function resolveKeyframePatch(
+  kfs: ClipKeyframe[],
+  localMs: number,
+  defaultEasing: string,
+): CuePatch | null {
+  if (kfs.length === 0) return null
+  const out: CuePatch = {}
+  let hasAny = false
+  const set = <K extends keyof CuePatch>(key: K, val: CuePatch[K]) => {
+    if (val !== undefined) {
+      out[key] = val
+      hasAny = true
+    }
+  }
+  set('enabled', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.enabled, interpBool))
+  set('color', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.color, lerpColor))
+  set('intensity', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.intensity, lerp))
+  set('pan', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.pan, lerpAngle))
+  set('tilt', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.tilt, lerp))
+  set('angle', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.angle, lerp))
+  set('length', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.length, lerp))
+  set('beamCount', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.beamCount, interpInt))
+  set('fanAngle', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.fanAngle, lerp))
+  set('fanRoll', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.fanRoll, lerp))
+  set('thickness', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.thickness, lerp))
+  set('laserSheet', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.laserSheet, interpBool))
+  set('followTarget', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.followTarget, interpStr))
+  set('movement', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.movement, interpStr))
+  set('amplitude', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.amplitude, lerp))
+  set('freq', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.freq, lerp))
+  set('rotateSpeed', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.rotateSpeed, lerp))
+  set('colorMode', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.colorMode, interpStr))
+  set('hsvSpeed', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.hsvSpeed, lerp))
+  set('phase', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.phase, lerp))
+  set('saturation', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.saturation, lerp))
+  set('value', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.value, lerp))
+  set('strobe', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.strobe, interpBool))
+  set('strobeTicks', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.strobeTicks, interpInt))
+  set('breathe', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.breathe, interpBool))
+  set('breathePeriod', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.breathePeriod, lerp))
+  set('flow', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.flow, interpBool))
+  set('flowDirection', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.flowDirection, interpStr))
+  set('flowSpeed', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.flowSpeed, lerp))
+  set('flowWidth', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.flowWidth, lerp))
+  set('flowGap', evalChannelOpt(kfs, localMs, defaultEasing, (p) => p.flowGap, lerp))
+  return hasAny ? out : null
+}
+
+function applyResolvedPatch(base: LightingState, p: CuePatch): LightingState {
+  return {
+    ...base,
+    enabled: p.enabled !== undefined ? p.enabled : base.enabled,
+    color: p.color !== undefined ? p.color : base.color,
+    intensity: p.intensity !== undefined ? p.intensity : base.intensity,
+    pan: p.pan !== undefined ? p.pan : base.pan,
+    tilt: p.tilt !== undefined ? p.tilt : base.tilt,
+    angle: p.angle !== undefined ? p.angle : base.angle,
+    length: p.length !== undefined ? p.length : base.length,
+    beamCount: p.beamCount !== undefined ? p.beamCount : base.beamCount,
+    fanAngle: p.fanAngle !== undefined ? p.fanAngle : base.fanAngle,
+    fanRoll: p.fanRoll !== undefined ? p.fanRoll : base.fanRoll,
+    thickness: p.thickness !== undefined ? p.thickness : base.thickness,
+    laserSheet: p.laserSheet !== undefined ? p.laserSheet : base.laserSheet,
+    followTarget: p.followTarget !== undefined ? p.followTarget : base.followTarget,
+    effect: {
+      ...base.effect,
+      movement: p.movement !== undefined ? p.movement : base.effect.movement,
+      amplitude: p.amplitude !== undefined ? p.amplitude : base.effect.amplitude,
+      freq: p.freq !== undefined ? p.freq : base.effect.freq,
+      rotateSpeed: p.rotateSpeed !== undefined ? p.rotateSpeed : base.effect.rotateSpeed,
+      colorMode: p.colorMode !== undefined ? p.colorMode : base.effect.colorMode,
+      hsvSpeed: p.hsvSpeed !== undefined ? p.hsvSpeed : base.effect.hsvSpeed,
+      phase: p.phase !== undefined ? p.phase : base.effect.phase,
+      saturation: p.saturation !== undefined ? p.saturation : base.effect.saturation,
+      value: p.value !== undefined ? p.value : base.effect.value,
+      strobe: p.strobe !== undefined ? p.strobe : base.effect.strobe,
+      strobeTicks: p.strobeTicks !== undefined ? p.strobeTicks : base.effect.strobeTicks,
+      breathe: p.breathe !== undefined ? p.breathe : base.effect.breathe,
+      breathePeriod: p.breathePeriod !== undefined ? p.breathePeriod : base.effect.breathePeriod,
+      flow: p.flow !== undefined ? p.flow : base.effect.flow,
+      flowDirection: p.flowDirection !== undefined ? p.flowDirection : base.effect.flowDirection,
+      flowSpeed: p.flowSpeed !== undefined ? p.flowSpeed : base.effect.flowSpeed,
+      flowWidth: p.flowWidth !== undefined ? p.flowWidth : base.effect.flowWidth,
+      flowGap: p.flowGap !== undefined ? p.flowGap : base.effect.flowGap,
+    },
+  }
+}
 
 function applyClipAt(
   base: LightingState,
   clip: TimelineClip,
   localMs: number,
   rawT: number,
+  preSortedKfs?: ClipKeyframe[],
 ): LightingState {
   const out = applyCuePatch(base, clip.startPatch, clip.endPatch, rawT, clip.easing)
-  const kfs = sortKeyframes(clip.keyframes)
+  const kfs = preSortedKfs ?? sortKeyframes(clip.keyframes)
   if (kfs.length === 0) {
     return out
   }
-  const defEasing = clip.easing || 'easeInOut'
-  return {
-    ...out,
-    enabled: evalChannel(out.enabled, kfs, localMs, defEasing, (p) => p.enabled, interpBool),
-    color: evalChannel(out.color, kfs, localMs, defEasing, (p) => p.color, lerpColor),
-    intensity: evalChannel(out.intensity, kfs, localMs, defEasing, (p) => p.intensity, lerp),
-    pan: evalChannel(out.pan, kfs, localMs, defEasing, (p) => p.pan, lerpAngle),
-    tilt: evalChannel(out.tilt, kfs, localMs, defEasing, (p) => p.tilt, lerp),
-    angle: evalChannel(out.angle, kfs, localMs, defEasing, (p) => p.angle, lerp),
-    length: evalChannel(out.length, kfs, localMs, defEasing, (p) => p.length, lerp),
-    beamCount: evalChannel(out.beamCount, kfs, localMs, defEasing, (p) => p.beamCount, interpInt),
-    fanAngle: evalChannel(out.fanAngle, kfs, localMs, defEasing, (p) => p.fanAngle, lerp),
-    fanRoll: evalChannel(out.fanRoll, kfs, localMs, defEasing, (p) => p.fanRoll, lerp),
-    thickness: evalChannel(out.thickness, kfs, localMs, defEasing, (p) => p.thickness, lerp),
-    laserSheet: evalChannel(out.laserSheet, kfs, localMs, defEasing, (p) => p.laserSheet, interpBool),
-    followTarget: evalChannel(
-      out.followTarget ?? '',
-      kfs,
-      localMs,
-      defEasing,
-      (p) => p.followTarget,
-      interpStr,
-    ),
-    effect: {
-      ...out.effect,
-      movement: evalChannel(out.effect.movement, kfs, localMs, defEasing, (p) => p.movement, interpStr),
-      amplitude: evalChannel(out.effect.amplitude, kfs, localMs, defEasing, (p) => p.amplitude, lerp),
-      freq: evalChannel(out.effect.freq, kfs, localMs, defEasing, (p) => p.freq, lerp),
-      rotateSpeed: evalChannel(out.effect.rotateSpeed, kfs, localMs, defEasing, (p) => p.rotateSpeed, lerp),
-      colorMode: evalChannel(out.effect.colorMode, kfs, localMs, defEasing, (p) => p.colorMode, interpStr),
-      hsvSpeed: evalChannel(out.effect.hsvSpeed, kfs, localMs, defEasing, (p) => p.hsvSpeed, lerp),
-      phase: evalChannel(out.effect.phase, kfs, localMs, defEasing, (p) => p.phase, lerp),
-      saturation: evalChannel(out.effect.saturation, kfs, localMs, defEasing, (p) => p.saturation, lerp),
-      value: evalChannel(out.effect.value, kfs, localMs, defEasing, (p) => p.value, lerp),
-      strobe: evalChannel(out.effect.strobe, kfs, localMs, defEasing, (p) => p.strobe, interpBool),
-      strobeTicks: evalChannel(out.effect.strobeTicks, kfs, localMs, defEasing, (p) => p.strobeTicks, interpInt),
-      breathe: evalChannel(out.effect.breathe, kfs, localMs, defEasing, (p) => p.breathe, interpBool),
-      breathePeriod: evalChannel(
-        out.effect.breathePeriod,
-        kfs,
-        localMs,
-        defEasing,
-        (p) => p.breathePeriod,
-        lerp,
-      ),
-      flow: evalChannel(out.effect.flow, kfs, localMs, defEasing, (p) => p.flow, interpBool),
-      flowDirection: evalChannel(
-        out.effect.flowDirection,
-        kfs,
-        localMs,
-        defEasing,
-        (p) => p.flowDirection,
-        interpStr,
-      ),
-      flowSpeed: evalChannel(out.effect.flowSpeed, kfs, localMs, defEasing, (p) => p.flowSpeed, lerp),
-      flowWidth: evalChannel(out.effect.flowWidth, kfs, localMs, defEasing, (p) => p.flowWidth, lerp),
-      flowGap: evalChannel(out.effect.flowGap, kfs, localMs, defEasing, (p) => p.flowGap, lerp),
-    },
-  }
+  const kp = resolveKeyframePatch(kfs, localMs, clip.easing || 'easeInOut')
+  return kp ? applyResolvedPatch(out, kp) : out
 }
 
 export function evaluateClipPatchAt(clip: TimelineClip, localMs: number): CuePatch {
@@ -430,9 +504,13 @@ export function evaluateClipPatchAt(clip: TimelineClip, localMs: number): CuePat
   return cuePatchFromLightingState(state)
 }
 
-export function evaluateClipStaggerAt(clip: TimelineClip, localMs: number): number {
+export function evaluateClipStaggerAt(
+  clip: TimelineClip,
+  localMs: number,
+  preSortedKfs?: ClipKeyframe[],
+): number {
   const base = Math.max(0, Math.min(40, Math.round(clip.staggerTicks ?? 0)))
-  const kfs = sortKeyframes(clip.keyframes)
+  const kfs = preSortedKfs ?? sortKeyframes(clip.keyframes)
   if (kfs.length === 0) return base
   const defEasing = clip.easing || 'easeInOut'
   const val = evalChannel(base, kfs, localMs, defEasing, (p) => p.staggerTicks, interpInt)
@@ -547,67 +625,134 @@ export function isPanelFixtureKind(kind?: string): boolean {
   return kind === 'q7' || kind === 'line'
 }
 
+interface IndexedEvalClip {
+  clip: TimelineClip
+  endMs: number
+  targets: string[]
+  sortedKfs: ClipKeyframe[]
+}
+
+interface ProjectEvalIndex {
+  durationMs: number
+  buckets: IndexedEvalClip[][]
+  extraTargetIds: string[]
+}
+
+const projectEvalIndexCache = new WeakMap<ShowProject, ProjectEvalIndex>()
+
+function getProjectEvalIndex(project: ShowProject): ProjectEvalIndex {
+  const cached = projectEvalIndexCache.get(project)
+  if (cached) return cached
+
+  let dur = Math.max(1000, project.durationMs || 60000)
+  const trackOrder = new Map<string, number>()
+  const trackMap = new Map<string, ShowProject['tracks'][number]>()
+  const extraSet = new Set<string>()
+  for (let i = 0; i < project.tracks.length; i++) {
+    const tr = project.tracks[i]
+    trackOrder.set(tr.id, i)
+    trackMap.set(tr.id, tr)
+    if (tr.targetIds) {
+      for (const id of tr.targetIds) extraSet.add(id)
+    }
+  }
+
+  const patchClips: IndexedEvalClip[] = []
+  for (let i = 0; i < project.clips.length; i++) {
+    const c = project.clips[i]
+    if (c.targetIds) {
+      for (const id of c.targetIds) extraSet.add(id)
+    }
+    const tr = trackMap.get(c.trackId)
+    if (tr?.muted || c.kind !== 'patch') continue
+    const endMs = c.startMs + Math.max(10, c.durationMs)
+    if (endMs > dur) dur = endMs
+    const targets = c.targetIds && c.targetIds.length > 0 ? c.targetIds : tr?.targetIds ?? []
+    if (targets.length === 0) continue
+    patchClips.push({
+      clip: c,
+      endMs,
+      targets,
+      sortedKfs: sortKeyframes(c.keyframes),
+    })
+  }
+
+  patchClips.sort((a, b) => {
+    const ta = trackOrder.get(a.clip.trackId) ?? 0
+    const tb = trackOrder.get(b.clip.trackId) ?? 0
+    if (ta !== tb) return ta - tb
+    if (a.clip.startMs !== b.clip.startMs) return a.clip.startMs - b.clip.startMs
+    return a.clip.id < b.clip.id ? -1 : a.clip.id > b.clip.id ? 1 : 0
+  })
+
+  const bucketCount = Math.floor(dur / 1000) + 2
+  const buckets: IndexedEvalClip[][] = Array.from({ length: bucketCount }, () => [])
+  for (let i = 0; i < patchClips.length; i++) {
+    const item = patchClips[i]
+    const s = Math.max(0, Math.floor(item.clip.startMs / 1000))
+    const e = Math.min(bucketCount - 1, Math.floor(item.endMs / 1000))
+    for (let b = s; b <= e; b++) {
+      buckets[b].push(item)
+    }
+  }
+
+  const idx: ProjectEvalIndex = {
+    durationMs: dur,
+    buckets,
+    extraTargetIds: Array.from(extraSet),
+  }
+  projectEvalIndexCache.set(project, idx)
+  return idx
+}
+
 export function evaluateShowProjectAt(
   project: ShowProject,
   timeMs: number,
   fixtures: ShowFixtureItem[],
 ): Record<string, LightingState> {
+  const index = getProjectEvalIndex(project)
   const out: Record<string, LightingState> = {}
   const kindById = new Map<string, string>()
   const seqById = new Map<string, number>()
-  for (const [id, kind] of Object.entries(project.fixtureKinds ?? {})) {
-    kindById.set(id, kind)
+  if (project.fixtureKinds) {
+    for (const [id, kind] of Object.entries(project.fixtureKinds)) {
+      kindById.set(id, kind)
+    }
   }
-  for (const f of fixtures) {
+  for (let i = 0; i < fixtures.length; i++) {
+    const f = fixtures[i]
     kindById.set(f.id, f.kind)
     if (f.seq !== undefined) seqById.set(f.id, f.seq)
     out[f.id] = makeBlackoutBaseState(f.state)
   }
-  for (const [id, st] of Object.entries(project.baseStates)) {
-    if (!out[id]) out[id] = makeBlackoutBaseState(st)
-  }
-  for (const tr of project.tracks) {
-    for (const id of tr.targetIds ?? []) {
-      if (!out[id]) out[id] = makeBlackoutBaseState()
+  if (project.baseStates) {
+    for (const [id, st] of Object.entries(project.baseStates)) {
+      if (!out[id]) out[id] = makeBlackoutBaseState(st)
     }
   }
-  for (const c of project.clips) {
-    for (const id of c.targetIds ?? []) {
-      if (!out[id]) out[id] = makeBlackoutBaseState()
-    }
+  for (let i = 0; i < index.extraTargetIds.length; i++) {
+    const id = index.extraTargetIds[i]
+    if (!out[id]) out[id] = makeBlackoutBaseState()
   }
 
-  const trackOrder = new Map<string, number>()
-  const trackMap = new Map<string, ShowProject['tracks'][number]>()
-  project.tracks.forEach((tr, idx) => {
-    trackOrder.set(tr.id, idx)
-    trackMap.set(tr.id, tr)
-  })
-
-  const clips = [...project.clips].sort((a, b) => {
-    const ta = trackOrder.get(a.trackId) ?? 0
-    const tb = trackOrder.get(b.trackId) ?? 0
-    if (ta !== tb) return ta - tb
-    if (a.startMs !== b.startMs) return a.startMs - b.startMs
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-  })
-
-  for (const c of clips) {
-    const tr = trackMap.get(c.trackId)
-    if (tr?.muted) continue
-    if (c.kind !== 'patch') continue
-    const endMs = c.startMs + Math.max(10, c.durationMs)
+  const bIdx = Math.max(0, Math.min(index.buckets.length - 1, Math.floor(timeMs / 1000)))
+  const bucket = index.buckets[bIdx]
+  for (let bi = 0; bi < bucket.length; bi++) {
+    const { clip: c, endMs, targets, sortedKfs } = bucket[bi]
     const atEndEdge = timeMs >= project.durationMs && endMs >= project.durationMs
     if (timeMs < c.startMs || (timeMs >= endMs && !atEndEdge)) continue
 
     const localMs = timeMs - c.startMs
-    const targets = c.targetIds && c.targetIds.length > 0 ? c.targetIds : tr?.targetIds ?? []
-    const staggerTicks = evaluateClipStaggerAt(c, localMs)
+    const staggerTicks = evaluateClipStaggerAt(c, localMs, sortedKfs)
     const rawT = c.durationMs <= 0 ? 1 : Math.max(0, Math.min(1, localMs / c.durationMs))
+    const kfPatch = sortedKfs.length > 0 ? resolveKeyframePatch(sortedKfs, localMs, c.easing || 'easeInOut') : null
     for (let idx = 0; idx < targets.length; idx++) {
       const id = targets[idx]
       const base = out[id] ?? makeBlackoutBaseState()
-      const next = applyClipAt(base, c, localMs, rawT)
+      let next = applyCuePatch(base, c.startPatch, c.endPatch, rawT, c.easing)
+      if (kfPatch) {
+        next = applyResolvedPatch(next, kfPatch)
+      }
       const seq = seqById.get(id) ?? idx
       next.effect = {
         ...next.effect,

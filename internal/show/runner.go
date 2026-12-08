@@ -20,10 +20,13 @@ type Runner struct {
 
 	mu             sync.Mutex
 	prepared       *PreparedShow
-	playing        bool
-	liveSync       bool
-	timeMs         int64
-	dispatched     int64
+	playing         bool
+	liveSync        bool
+	timeMs          int64
+	playStartMono   time.Time
+	playStartOffset int64
+	lastTriggerMs   int64
+	dispatched      int64
 	dispatchGen    uint64
 	lastEval       map[string]protocol.LightingState
 	lastSent       map[string]protocol.LightingState
@@ -162,10 +165,7 @@ func (r *Runner) SetLiveSync(enabled bool) {
 
 func (r *Runner) collectSceneTriggersLocked(p *PreparedShow, fromMs, toMs int64) []string {
 	var out []string
-	for _, c := range p.Clips {
-		if p.MutedTrack[c.TrackID] || c.Kind != "scene" || c.SceneID == "" {
-			continue
-		}
+	for _, c := range p.SceneClips {
 		if c.StartMs >= fromMs && c.StartMs <= toMs && !r.triggeredScene[c.ID] {
 			r.triggeredScene[c.ID] = true
 			out = append(out, c.SceneID)
@@ -196,13 +196,16 @@ func (r *Runner) Play() error {
 	stopCh := r.stopCh
 	startOffset := r.timeMs
 	startMono := time.Now()
+	r.playStartMono = startMono
+	r.playStartOffset = startOffset
+	r.lastTriggerMs = startOffset
 	live := r.liveSync
 	r.lastEval = make(map[string]protocol.LightingState)
 	r.lastSent = make(map[string]protocol.LightingState)
 	r.lastGroupDelay = make(map[string]int)
 	r.triggeredScene = make(map[string]bool)
-	for _, c := range p.Clips {
-		if c.Kind == "scene" && c.StartMs < startOffset {
+	for _, c := range p.SceneClips {
+		if c.StartMs < startOffset {
 			r.triggeredScene[c.ID] = true
 		}
 	}
@@ -228,13 +231,24 @@ func (r *Runner) Play() error {
 	if live {
 		r.dispatchLive(gen, p.StageID, sceneIDs, gDelays, states, true)
 	}
-	go r.loop(stopCh, gen, startMono, startOffset)
+	go r.loop(stopCh, gen)
 	return nil
 }
 
 func (r *Runner) Pause() {
 	r.mu.Lock()
 	wasPlaying := r.playing
+	p := r.prepared
+	if wasPlaying {
+		curMs := r.playStartOffset + time.Since(r.playStartMono).Milliseconds()
+		if curMs < 0 {
+			curMs = 0
+		}
+		if p != nil && curMs > p.DurationMs {
+			curMs = p.DurationMs
+		}
+		r.timeMs = curMs
+	}
 	r.playing = false
 	r.dispatchGen++
 	gen := r.dispatchGen
@@ -243,7 +257,6 @@ func (r *Runner) Pause() {
 		close(r.stopCh)
 		r.stopCh = nil
 	}
-	p := r.prepared
 	pausedMs := r.timeMs
 	live := r.liveSync
 	prevSent := make(map[string]protocol.LightingState, len(r.lastSent))
@@ -362,10 +375,13 @@ func (r *Runner) SeekTo(timeMs int64) {
 	var sceneIDs []string
 	if p != nil && wasPlaying {
 		r.playing = true
+		r.playStartMono = time.Now()
+		r.playStartOffset = timeMs
+		r.lastTriggerMs = timeMs
 		newStopCh = make(chan struct{})
 		r.stopCh = newStopCh
-		for _, c := range p.Clips {
-			if c.Kind == "scene" && c.StartMs < timeMs {
+		for _, c := range p.SceneClips {
+			if c.StartMs < timeMs {
 				r.triggeredScene[c.ID] = true
 			}
 		}
@@ -395,8 +411,74 @@ func (r *Runner) SeekTo(timeMs int64) {
 	}
 	r.emitState()
 	if wasPlaying && p != nil {
-		go r.loop(newStopCh, gen, time.Now(), timeMs)
+		go r.loop(newStopCh, gen)
 	}
+}
+
+func (r *Runner) Nudge(deltaMs int64) int64 {
+	r.mu.Lock()
+	p := r.prepared
+	now := time.Now()
+	curMs := r.timeMs
+	if r.playing {
+		curMs = r.playStartOffset + now.Sub(r.playStartMono).Milliseconds()
+	}
+	targetMs := curMs + deltaMs
+	if targetMs < 0 {
+		targetMs = 0
+	}
+	if p != nil && targetMs > p.DurationMs {
+		targetMs = p.DurationMs
+	}
+	r.timeMs = targetMs
+	wasPlaying := r.playing
+	var sceneIDs []string
+	if wasPlaying {
+		r.playStartMono = now
+		r.playStartOffset = targetMs
+		r.lastTriggerMs = targetMs
+		if p != nil {
+			if deltaMs < 0 {
+				for _, c := range p.SceneClips {
+					if c.StartMs > targetMs {
+						delete(r.triggeredScene, c.ID)
+					}
+				}
+			} else if deltaMs > 0 {
+				sceneIDs = r.collectSceneTriggersLocked(p, curMs, targetMs)
+			}
+		}
+	}
+	live := r.liveSync
+	gen := r.dispatchGen
+	r.mu.Unlock()
+
+	if p != nil {
+		states, gDelays := EvaluatePreparedAt(p, targetMs)
+		changed := make(map[string]protocol.LightingState)
+		r.mu.Lock()
+		if r.dispatchGen == gen {
+			for id, next := range states {
+				if prev, ok := r.lastEval[id]; !ok || !statesEqual(prev, next) {
+					r.lastEval[id] = next
+					changed[id] = next
+				}
+			}
+		}
+		r.mu.Unlock()
+
+		r.emitFrame(ShowFrameEvent{
+			Reset:   true,
+			Playing: wasPlaying,
+			TimeMs:  targetMs,
+			Changes: states,
+		})
+		if wasPlaying && live && (len(sceneIDs) > 0 || len(changed) > 0 || len(gDelays) > 0) {
+			r.dispatchLive(gen, p.StageID, sceneIDs, gDelays, changed, true)
+		}
+	}
+	r.emitState()
+	return targetMs
 }
 
 func (r *Runner) BlackoutFixtures(ids []string) {
@@ -545,7 +627,7 @@ func (r *Runner) isGenCurrent(gen uint64) bool {
 	return r.dispatchGen == gen
 }
 
-func (r *Runner) loop(stopCh chan struct{}, gen uint64, startMono time.Time, startOffset int64) {
+func (r *Runner) loop(stopCh chan struct{}, gen uint64) {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -555,22 +637,26 @@ func (r *Runner) loop(stopCh chan struct{}, gen uint64, startMono time.Time, sta
 		case <-stopCh:
 			return
 		case <-ticker.C:
-			elapsed := startOffset + time.Since(startMono).Milliseconds()
-
 			r.mu.Lock()
 			p := r.prepared
 			if !r.playing || p == nil || r.dispatchGen != gen {
 				r.mu.Unlock()
 				return
 			}
+			elapsed := r.playStartOffset + time.Since(r.playStartMono).Milliseconds()
+			if elapsed < 0 {
+				elapsed = 0
+			}
 			finished := elapsed >= p.DurationMs
 			if finished {
 				elapsed = p.DurationMs
 			}
+			prevMs := r.lastTriggerMs
 			r.timeMs = elapsed
+			r.lastTriggerMs = elapsed
 			live := r.liveSync
 			stageID := p.StageID
-			sceneIDs := r.collectSceneTriggersLocked(p, startOffset, elapsed)
+			sceneIDs := r.collectSceneTriggersLocked(p, prevMs, elapsed)
 			r.mu.Unlock()
 
 			states, gDelays := EvaluatePreparedAt(p, elapsed)

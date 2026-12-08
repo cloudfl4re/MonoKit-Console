@@ -464,6 +464,10 @@ func (s *ShowService) Seek(_ context.Context, timeMs int64) {
 	s.runner.SeekTo(timeMs)
 }
 
+func (s *ShowService) Nudge(_ context.Context, deltaMs int64) int64 {
+	return s.runner.Nudge(deltaMs)
+}
+
 func (s *ShowService) SetLiveSync(_ context.Context, enabled bool) {
 	s.runner.SetLiveSync(enabled)
 }

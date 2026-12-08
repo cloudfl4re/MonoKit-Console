@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   Activity,
   Check,
@@ -38,6 +38,12 @@ import {
   type BeatAnalysisStatus,
 } from '../engine/beatDetector'
 import { liveFrameBus } from '../engine/liveFrameBus'
+import {
+  TimelineTrackRow,
+  type IndexedKeyframe,
+  type IndexedTrackClip,
+  type TimelineTrackActions,
+} from './TimelineTrackRow'
 import {
   cloneCuePatch,
   collectAnimatedPatchKeys,
@@ -182,23 +188,41 @@ function cloneClip(c: TimelineClip): TimelineClip {
 
 function cloneTimeline(p: ShowProject): ProjectHistoryEntry {
   return {
-    tracks: p.tracks.map((t) => ({
-      ...t,
-      targetIds: t.targetIds ? [...t.targetIds] : undefined,
-    })),
-    clips: p.clips.map(cloneClip),
+    tracks: [...p.tracks],
+    clips: [...p.clips],
     durationMs: p.durationMs,
     bpm: p.bpm,
-    audio: p.audio
-      ? {
-          ...p.audio,
-          beats: p.audio.beats ? [...p.audio.beats] : undefined,
-          rawBeats: p.audio.rawBeats ? [...p.audio.rawBeats] : undefined,
-          manualBeats: p.audio.manualBeats ? [...p.audio.manualBeats] : undefined,
-        }
-      : undefined,
-    markers: p.markers ? p.markers.map((m) => ({ ...m })) : undefined,
+    audio: p.audio ? { ...p.audio } : undefined,
+    markers: p.markers ? [...p.markers] : undefined,
   }
+}
+
+const EMPTY_INDEXED_CLIPS: readonly IndexedTrackClip[] = []
+const EMPTY_SELECTED_IDS: readonly string[] = []
+const clipKeyframesCache = new WeakMap<TimelineClip, IndexedKeyframe[]>()
+
+function sameStringArray(a?: readonly string[], b?: readonly string[]): boolean {
+  const al = a?.length ?? 0
+  const bl = b?.length ?? 0
+  if (al !== bl) return false
+  for (let i = 0; i < al; i++) {
+    if (a![i] !== b![i]) return false
+  }
+  return true
+}
+
+function getIndexedKeyframes(c: TimelineClip): IndexedKeyframe[] {
+  const cached = clipKeyframesCache.get(c)
+  if (cached) return cached
+  const sorted = sortKeyframes(c.keyframes)
+  const out: IndexedKeyframe[] = sorted.map((kf) => ({
+    kf,
+    pct: c.durationMs > 0 ? Math.max(0, Math.min(100, (kf.offsetMs / c.durationMs) * 100)) : 0,
+    absMs: c.startMs + kf.offsetMs,
+    title: `${formatMs(c.startMs + kf.offsetMs)} · ${summarizeKeyframeElements(kf.patch)}`,
+  }))
+  clipKeyframesCache.set(c, out)
+  return out
 }
 
 function makeDefaultProject(stageId: string, sceneName: string): ShowProject {
@@ -406,6 +430,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     originScrollLeft: number
     originTrackId: string
     items: { id: string; trackId: string; startMs: number; durationMs: number; el: HTMLElement | null }[]
+    minStart: number
     lastDtMs: number
     lastTargetTrackId: string
     lastStartMs: number
@@ -452,6 +477,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     bodyOriginY: number
     trackRows: Map<string, { top: number; bottom: number }>
     hoveredIds: Set<string>
+    clipElMap: Map<string, HTMLElement>
   } | null>(null)
 
   const availableFixtures = useMemo<ShowFixtureItem[]>(() => {
@@ -511,19 +537,65 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     }
   }
 
-  const syncProjectLive = (proj: ShowProject) => {
+  const buildLiveSyncPayload = (proj: ShowProject): ShowProject => {
+    const base = buildSyncProject(proj)
+    const trackTargets = new Map<string, string[]>()
+    for (const tr of base.tracks) {
+      if (tr.targetIds && tr.targetIds.length > 0) {
+        trackTargets.set(tr.id, tr.targetIds)
+      }
+    }
+    let changed = false
+    const compactClips = base.clips.map((c) => {
+      if (c.targetIds && c.targetIds.length > 0) {
+        const trIds = trackTargets.get(c.trackId)
+        if (trIds && sameStringArray(c.targetIds, trIds)) {
+          changed = true
+          return { ...c, targetIds: undefined }
+        }
+      }
+      return c
+    })
+    return changed ? { ...base, clips: compactClips } : base
+  }
+
+  const pendingLiveSyncProjRef = useRef<ShowProject | null>(null)
+
+  const syncProjectLive = (proj: ShowProject, immediate = false) => {
     if (!hasBridge()) return
-    void ShowAPI.syncProject(buildSyncProject(proj)).catch(() => {})
+    pendingLiveSyncProjRef.current = proj
+    if (autoSyncTimerRef.current !== null) {
+      window.clearTimeout(autoSyncTimerRef.current)
+      autoSyncTimerRef.current = null
+    }
+    if (immediate) {
+      pendingLiveSyncProjRef.current = null
+      void ShowAPI.syncProject(buildLiveSyncPayload(proj)).catch(() => {})
+      return
+    }
+    autoSyncTimerRef.current = window.setTimeout(() => {
+      autoSyncTimerRef.current = null
+      const latest = pendingLiveSyncProjRef.current
+      pendingLiveSyncProjRef.current = null
+      if (latest) {
+        void ShowAPI.syncProject(buildLiveSyncPayload(latest)).catch(() => {})
+      }
+    }, 32)
   }
 
   const scheduleAutoSaveProject = (proj: ShowProject) => {
     if (!hasBridge()) return
+    pendingLiveSyncProjRef.current = proj
     if (autoSyncTimerRef.current !== null) {
       window.clearTimeout(autoSyncTimerRef.current)
     }
     autoSyncTimerRef.current = window.setTimeout(() => {
       autoSyncTimerRef.current = null
-      void ShowAPI.syncProject(buildSyncProject(proj)).catch(() => {})
+      const latest = pendingLiveSyncProjRef.current
+      pendingLiveSyncProjRef.current = null
+      if (latest) {
+        void ShowAPI.syncProject(buildLiveSyncPayload(latest)).catch(() => {})
+      }
     }, 60)
     pendingAutoSaveProjRef.current = proj
     if (autoSaveTimerRef.current !== null) {
@@ -814,8 +886,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       scrollerWidthRef.current = nextClientW
     }
     const laneVisW = Math.max(320, scrollerWidthRef.current - 216)
-    const overscan = Math.max(800, Math.round(laneVisW * 1.1))
-    const threshold = Math.max(250, Math.round(laneVisW * 0.35))
+    const overscan = Math.max(320, Math.round(laneVisW * 0.45))
+    const threshold = Math.max(120, Math.round(laneVisW * 0.18))
     const cur = viewRangeRef.current
     const visStart = Math.max(0, nextScrollLeft)
     const visEnd = nextScrollLeft + laneVisW
@@ -824,13 +896,27 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       (visStart < cur.startPx + threshold && cur.startPx > 0) ||
       visEnd > cur.endPx - threshold
     ) {
-      const startPx = Math.max(0, Math.floor((visStart - overscan) / 100) * 100)
-      const endPx = Math.ceil((visEnd + overscan) / 100) * 100
+      const startPx = Math.max(0, Math.floor((visStart - overscan) / 80) * 80)
+      const endPx = Math.ceil((visEnd + overscan) / 80) * 80
       if (startPx !== cur.startPx || endPx !== cur.endPx) {
         const next = { startPx, endPx }
         viewRangeRef.current = next
         setViewRange(next)
       }
+    }
+  }
+
+  const hasAnyKeyframesRef = useRef(false)
+
+  const syncActiveKeyframesDOM = (ms: number) => {
+    if (!hasAnyKeyframesRef.current) return
+    const root = tracksScrollRef.current
+    if (!root) return
+    const nodes = root.querySelectorAll<HTMLElement>('.mk-kf-diamond')
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i]
+      const absMs = Number(el.dataset.kfMs)
+      el.classList.toggle('active', Math.abs(absMs - ms) <= KEYFRAME_HIT_TOLERANCE_MS)
     }
   }
 
@@ -866,6 +952,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           scrubberRef.current.value = String(rounded)
         }
       }
+      syncActiveKeyframesDOM(clamped)
     }
   }
 
@@ -1083,19 +1170,41 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     for (const mk of timelineMarkersRef.current) {
       out.push(mk.timeMs)
     }
+    out.sort((a, b) => a - b)
+    let w = 0
+    for (let i = 0; i < out.length; i++) {
+      if (w === 0 || out[i] !== out[w - 1]) {
+        out[w++] = out[i]
+      }
+    }
+    out.length = w
     return out
   }
 
   const findSnap = (candidateMs: number, targets: number[]): number | null => {
-    if (!snapEnabledRef.current || targets.length === 0) return null
+    const n = targets.length
+    if (!snapEnabledRef.current || n === 0) return null
     const tolMs = (8 / Math.max(1, pxPerSecRef.current)) * 1000
+    let lo = 0
+    let hi = n
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (targets[mid] < candidateMs) lo = mid + 1
+      else hi = mid
+    }
     let best: number | null = null
     let bestDiff = tolMs + 1
-    for (const t of targets) {
-      const diff = Math.abs(t - candidateMs)
+    if (lo < n) {
+      const diff = Math.abs(targets[lo] - candidateMs)
       if (diff <= tolMs && diff < bestDiff) {
-        best = t
         bestDiff = diff
+        best = targets[lo]
+      }
+    }
+    if (lo > 0) {
+      const diff = Math.abs(targets[lo - 1] - candidateMs)
+      if (diff <= tolMs && diff < bestDiff) {
+        best = targets[lo - 1]
       }
     }
     return best
@@ -1111,7 +1220,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
 
   useEffect(() => {
     if (!active) return
-    return liveFrameBus.subscribeShowTime((tMs, isPlaying) => {
+    return liveFrameBus.subscribeShowTime((tMs, isPlaying, reset) => {
       const now = performance.now()
       if (!isPlaying) {
         playClockRef.current = { baseMs: tMs, syncPerf: now, playing: false }
@@ -1122,7 +1231,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       }
       const cur = playClockRef.current
       const predicted = cur.playing ? cur.baseMs + (now - cur.syncPerf) : tMs
-      if (!cur.playing || Math.abs(tMs - predicted) > 80) {
+      if (reset || !cur.playing || Math.abs(tMs - predicted) > 80) {
         playClockRef.current = { baseMs: tMs, syncPerf: now, playing: true }
         if (!scrubbingRef.current && !dragKeyframeRef.current) {
           applyPlayheadDOM(tMs, now, true)
@@ -1207,6 +1316,27 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     }
   }
 
+  const handleNudgeMs = async (deltaMs: number) => {
+    if (playingRef.current && hasBridge()) {
+      try {
+        const nextMs = await ShowAPI.nudge(deltaMs)
+        const clock = playClockRef.current
+        const liveMs = clock.playing
+          ? clock.baseMs + (performance.now() - clock.syncPerf)
+          : nextMs
+        const audio = audioRef.current
+        if (audio && projectRef.current.audio?.mediaKey) {
+          audio.currentTime = Math.max(0, liveMs - audioOffsetMsRef.current) / 1000
+        }
+        scrollPlayheadIntoView(liveMs, 'follow')
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : '同步微调失败')
+      }
+      return
+    }
+    seekToMs(playheadRef.current + deltaMs, true, 'follow')
+  }
+
   useEffect(() => {
     const audio = audioRef.current
     if (!audio) return
@@ -1252,14 +1382,32 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       bottom: number,
     ): Set<string> => {
       const hits = new Set<string>()
-      const pps = pxPerSecRef.current
-      for (const c of projectRef.current.clips) {
-        const row = cur.trackRows.get(c.trackId)
-        if (!row) continue
-        const clipL = 216 + (c.startMs / 1000) * pps
-        const clipR = clipL + Math.max(3, (c.durationMs / 1000) * pps)
-        if (!(clipR < left || clipL > right || row.bottom < top || row.top > bottom)) {
-          hits.add(c.id)
+      const pps = Math.max(1, pxPerSecRef.current)
+      const laneLeft = left - 216
+      const laneRight = right - 216
+      if (laneRight < 0) return hits
+      const minStartMs = (laneLeft / pps) * 1000 - (4 / pps) * 1000
+      const maxStartMs = (laneRight / pps) * 1000
+      const byTrack = clipsByTrackRef.current
+      for (const [trackId, row] of cur.trackRows) {
+        if (row.bottom < top || row.top > bottom) continue
+        const items = byTrack.get(trackId)
+        if (!items || items.length === 0) continue
+        let lo = 0
+        let hi = items.length
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1
+          if (items[mid].maxEndPrefixMs < minStartMs) lo = mid + 1
+          else hi = mid
+        }
+        for (let i = lo; i < items.length; i++) {
+          const c = items[i].clip
+          if (c.startMs > maxStartMs) break
+          const clipL = 216 + (c.startMs / 1000) * pps
+          const clipR = clipL + Math.max(3, (c.durationMs / 1000) * pps)
+          if (!(clipR < left || clipL > right)) {
+            hits.add(c.id)
+          }
         }
       }
       return hits
@@ -1420,12 +1568,12 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             const nextHovered = computeMarqueeHits(cur, left, top, right, bottom)
             for (const prevId of cur.hoveredIds) {
               if (!nextHovered.has(prevId)) {
-                scroller.querySelector<HTMLElement>(`[data-clip-id="${prevId}"]`)?.classList.remove('multi-hover')
+                cur.clipElMap.get(prevId)?.classList.remove('multi-hover')
               }
             }
             for (const nextId of nextHovered) {
               if (!cur.hoveredIds.has(nextId)) {
-                scroller.querySelector<HTMLElement>(`[data-clip-id="${nextId}"]`)?.classList.add('multi-hover')
+                cur.clipElMap.get(nextId)?.classList.add('multi-hover')
               }
             }
             cur.hoveredIds = nextHovered
@@ -1575,7 +1723,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
         const dx = clientX - d.originX + scrollDeltaX
         const rawDtMs = Math.round(((dx / pxPerSecRef.current) * 1000) / 10) * 10
         if (d.mode === 'move') {
-          const minStart = Math.min(...d.items.map((it) => it.startMs))
+          const minStart = d.minStart
           let clampedDt = Math.max(-minStart, rawDtMs)
           const p0 = d.items[0]
           const candStart = p0.startMs + clampedDt
@@ -2244,20 +2392,105 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     return ticks
   }, [project.durationMs, pxPerSec, viewRange])
 
-  const clipsByTrack = useMemo(() => {
-    const map = new Map<string, { clip: TimelineClip; sortedKfs: ClipKeyframe[] }[]>()
-    for (const c of project.clips) {
-      let arr = map.get(c.trackId)
+  const prevTrackClipsCacheRef = useRef<
+    Map<string, { raw: TimelineClip[]; indexed: IndexedTrackClip[] }>
+  >(new Map())
+
+  const { clipsByTrack, clipById } = useMemo(() => {
+    const rawByTrack = new Map<string, TimelineClip[]>()
+    const idMap = new Map<string, TimelineClip>()
+    let hasKfs = false
+    for (let i = 0; i < project.clips.length; i++) {
+      const c = project.clips[i]
+      idMap.set(c.id, c)
+      if (!hasKfs && c.keyframes && c.keyframes.length > 0) hasKfs = true
+      let arr = rawByTrack.get(c.trackId)
       if (!arr) {
         arr = []
-        map.set(c.trackId, arr)
+        rawByTrack.set(c.trackId, arr)
       }
-      arr.push({ clip: c, sortedKfs: sortKeyframes(c.keyframes) })
+      arr.push(c)
     }
-    return map
+    hasAnyKeyframesRef.current = hasKfs
+
+    const prevCache = prevTrackClipsCacheRef.current
+    const nextCache = new Map<string, { raw: TimelineClip[]; indexed: IndexedTrackClip[] }>()
+    const outMap = new Map<string, IndexedTrackClip[]>()
+
+    for (const [trackId, raw] of rawByTrack) {
+      const prev = prevCache.get(trackId)
+      let unchanged = Boolean(prev && prev.raw.length === raw.length)
+      if (unchanged && prev) {
+        for (let i = 0; i < raw.length; i++) {
+          if (prev.raw[i] !== raw[i]) {
+            unchanged = false
+            break
+          }
+        }
+      }
+      if (unchanged && prev) {
+        nextCache.set(trackId, prev)
+        outMap.set(trackId, prev.indexed)
+        continue
+      }
+      const sortedRaw = [...raw].sort((a, b) =>
+        a.startMs !== b.startMs ? a.startMs - b.startMs : a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+      )
+      let maxEndPrefix = 0
+      const indexed: IndexedTrackClip[] = sortedRaw.map((c) => {
+        const endMs = c.startMs + Math.max(10, c.durationMs)
+        if (endMs > maxEndPrefix) maxEndPrefix = endMs
+        return {
+          clip: c,
+          endMs,
+          maxEndPrefixMs: maxEndPrefix,
+          sortedKfs: getIndexedKeyframes(c),
+        }
+      })
+      nextCache.set(trackId, { raw, indexed })
+      outMap.set(trackId, indexed)
+    }
+    prevTrackClipsCacheRef.current = nextCache
+    return { clipsByTrack: outMap, clipById: idMap }
   }, [project.clips])
 
-  const selectedClipSet = useMemo(() => new Set(selectedClipIds), [selectedClipIds])
+  const clipsByTrackRef = useRef(clipsByTrack)
+  clipsByTrackRef.current = clipsByTrack
+  const clipByIdRef = useRef(clipById)
+  clipByIdRef.current = clipById
+
+  const prevSelByTrackRef = useRef<Map<string, readonly string[]>>(new Map())
+
+  const selectedIdsByTrack = useMemo(() => {
+    const grouped = new Map<string, string[]>()
+    for (let i = 0; i < selectedClipIds.length; i++) {
+      const id = selectedClipIds[i]
+      const c = clipById.get(id)
+      if (!c) continue
+      let arr = grouped.get(c.trackId)
+      if (!arr) {
+        arr = []
+        grouped.set(c.trackId, arr)
+      }
+      arr.push(id)
+    }
+    const prev = prevSelByTrackRef.current
+    const next = new Map<string, readonly string[]>()
+    for (const [trackId, arr] of grouped) {
+      const oldArr = prev.get(trackId)
+      if (oldArr && sameStringArray(oldArr, arr)) {
+        next.set(trackId, oldArr)
+      } else {
+        next.set(trackId, arr)
+      }
+    }
+    prevSelByTrackRef.current = next
+    return next
+  }, [selectedClipIds, clipById])
+
+  useLayoutEffect(() => {
+    syncActiveKeyframesDOM(playheadRef.current)
+  }, [clipsByTrack, viewRange, pxPerSec, project.tracks])
 
   const timelineActionsRef = useRef({
     seekToMs: (_ms: number, _immediate?: boolean, _scrollMode?: 'center' | 'follow') => {},
@@ -2930,7 +3163,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       setDraftStaggerTicks(evaluatedStagger)
     }
     if (!playback?.playing) setPreviewMode('timeline')
-    syncProjectLive(nextProj)
     scheduleAutoSaveProject(nextProj)
   }
   toggleElementKeyframeRef.current = toggleClipElementKeyframe
@@ -3775,7 +4007,12 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     setPlayBusy(true)
     try {
       const resumeMs = playheadRef.current >= project.durationMs ? 0 : playheadRef.current
-      await ShowAPI.syncProject(buildSyncProject(project))
+      if (autoSyncTimerRef.current !== null) {
+        window.clearTimeout(autoSyncTimerRef.current)
+        autoSyncTimerRef.current = null
+      }
+      pendingLiveSyncProjRef.current = null
+      await ShowAPI.syncProject(buildLiveSyncPayload(project))
       if (resumeMs > 0 || (playback?.timeMs ?? 0) !== resumeMs) {
         await ShowAPI.seek(resumeMs)
       }
@@ -3847,6 +4084,277 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     startRenameTrack,
     commitTrackRename,
     cancelTrackRename,
+  }
+
+  const trackRowActionsRef = useRef<TimelineTrackActions>({
+    onTrackClick: () => {},
+    onTrackContextMenu: () => {},
+    onRenameDraftChange: () => {},
+    onCommitTrackRename: () => {},
+    onCancelTrackRename: () => {},
+    onStartRenameTrack: () => {},
+    onSelectTrackTargets: () => {},
+    onBindSelectedToTrack: () => {},
+    onAddSceneClipToTrack: () => {},
+    onToggleTrackMute: () => {},
+    onDeleteTrack: () => {},
+    onLaneMouseDown: () => {},
+    onLaneContextMenu: () => {},
+  })
+
+  trackRowActionsRef.current = {
+    onTrackClick: (trackId) => setActiveTrackId(trackId),
+    onTrackContextMenu: (e, trackId) => {
+      e.preventDefault()
+      e.stopPropagation()
+      setActiveTrackId(trackId)
+      setCtxMenu({
+        x: e.clientX,
+        y: e.clientY,
+        kind: 'track',
+        trackId,
+        clickMs: playheadRef.current,
+      })
+    },
+    onRenameDraftChange: setTrackNameDraft,
+    onCommitTrackRename: commitTrackRename,
+    onCancelTrackRename: cancelTrackRename,
+    onStartRenameTrack: startRenameTrack,
+    onSelectTrackTargets: (targetIds) => {
+      onSelectedIdsChange([...targetIds])
+      onToast(`已选中 ${targetIds.length} 盏轨道绑定灯具`)
+    },
+    onBindSelectedToTrack: bindSelectedToTrack,
+    onAddSceneClipToTrack: (trackId) => addSceneClipToTrack(trackId),
+    onToggleTrackMute: (trackId) => timelineActionsRef.current.toggleTrackMute(trackId),
+    onDeleteTrack: deleteTrack,
+    onLaneMouseDown: (e: ReactMouseEvent<HTMLDivElement>, trackId: string) => {
+      if (e.button !== 0) return
+      const target = e.target as HTMLElement | null
+      const kfEl = target?.closest<HTMLElement>('[data-kf-id]')
+      const clipEl = target?.closest<HTMLElement>('[data-clip-id]')
+      if (kfEl && clipEl) {
+        const clipId = clipEl.dataset.clipId
+        const kfId = kfEl.dataset.kfId
+        const c = clipId ? clipByIdRef.current.get(clipId) : undefined
+        const kf = c?.keyframes?.find((k) => k.id === kfId)
+        if (c && kf) {
+          e.stopPropagation()
+          setSelectedClipIds([c.id])
+          setActiveTrackId(c.trackId)
+          setPreviewMode('timeline')
+          lastPointerRef.current = { x: e.clientX, y: e.clientY }
+          kfEl.classList.add('is-dragging')
+          dragKeyframeRef.current = {
+            clipId: c.id,
+            kfId: kf.id,
+            el: kfEl,
+            originX: e.clientX,
+            originScrollLeft: tracksScrollRef.current?.scrollLeft ?? 0,
+            originOffsetMs: kf.offsetMs,
+            durationMs: c.durationMs,
+            clipStartMs: c.startMs,
+            lastOffsetMs: kf.offsetMs,
+            moved: false,
+            rafPending: false,
+            snapTargets: timelineActionsRef.current.collectSnapTargets(undefined, `${c.id}:${kf.id}`),
+          }
+          return
+        }
+      }
+
+      if (clipEl) {
+        const clipId = clipEl.dataset.clipId
+        const c = clipId ? clipByIdRef.current.get(clipId) : undefined
+        if (c) {
+          e.stopPropagation()
+          const handleEl = target?.closest<HTMLElement>('[data-clip-handle]')
+          const handleSide = handleEl?.dataset.clipHandle
+          if (handleSide === 'left' || handleSide === 'right') {
+            setSelectedClipIds([c.id])
+            lastPointerRef.current = { x: e.clientX, y: e.clientY }
+            dragClipRef.current = {
+              primaryId: c.id,
+              kind: c.kind,
+              mode: handleSide === 'left' ? 'resize-left' : 'resize',
+              originX: e.clientX,
+              originY: e.clientY,
+              originScrollLeft: tracksScrollRef.current?.scrollLeft ?? 0,
+              originTrackId: c.trackId,
+              items: [
+                {
+                  id: c.id,
+                  trackId: c.trackId,
+                  startMs: c.startMs,
+                  durationMs: c.durationMs,
+                  el: clipEl,
+                },
+              ],
+              minStart: c.startMs,
+              lastDtMs: 0,
+              lastTargetTrackId: c.trackId,
+              lastStartMs: c.startMs,
+              lastDurationMs: c.durationMs,
+              rafPending: false,
+              snapTargets: timelineActionsRef.current.collectSnapTargets(new Set([c.id])),
+              originRowEl: null,
+              scrollerRect: null,
+              bodyOriginY: 24,
+              originLaneTop: 0,
+              lanes: [],
+              canSwitchTrack: false,
+              ghostTrack: 'none',
+              appliedGhostTrack: 'none',
+            }
+            return
+          }
+
+          let nextIds = selectedClipIdsRef.current
+          if (e.ctrlKey || e.metaKey || e.shiftKey) {
+            nextIds = nextIds.includes(c.id) ? nextIds.filter((x) => x !== c.id) : [...nextIds, c.id]
+            setSelectedClipIds(nextIds)
+          } else if (!nextIds.includes(c.id)) {
+            nextIds = [c.id]
+            setSelectedClipIds(nextIds)
+          }
+          setActiveTrackId(c.trackId)
+          setPreviewMode('timeline')
+          const dragIds = nextIds.includes(c.id) ? nextIds : [c.id]
+          const dragIdSet = new Set(dragIds)
+          const dragClips: TimelineClip[] = []
+          let minStart = Infinity
+          for (let i = 0; i < dragIds.length; i++) {
+            const cl = clipByIdRef.current.get(dragIds[i])
+            if (cl) {
+              dragClips.push(cl)
+              if (cl.startMs < minStart) minStart = cl.startMs
+            }
+          }
+          if (!Number.isFinite(minStart)) minStart = c.startMs
+          const canSwitchTrack = dragClips.length > 0 && dragClips.every((cl) => cl.trackId === c.trackId)
+          lastPointerRef.current = { x: e.clientX, y: e.clientY }
+          const { scrollerRect, bodyOriginY, lanes } = timelineActionsRef.current.captureLaneGeometry()
+          const originLane = lanes.find((l) => l.id === c.trackId)
+          const originRowEl = clipEl.closest<HTMLElement>('.mk-track-row')
+          if (canSwitchTrack && originRowEl) {
+            originRowEl.classList.add('has-dragging-clip')
+          }
+          let elById: Map<string, HTMLElement> | null = null
+          if (dragClips.length > 1 && tracksScrollRef.current) {
+            elById = new Map()
+            const domClips = tracksScrollRef.current.querySelectorAll<HTMLElement>('[data-clip-id]')
+            for (let i = 0; i < domClips.length; i++) {
+              const id = domClips[i].dataset.clipId
+              if (id && dragIdSet.has(id)) elById.set(id, domClips[i])
+            }
+          }
+          dragClipRef.current = {
+            primaryId: c.id,
+            kind: c.kind,
+            mode: 'move',
+            originX: e.clientX,
+            originY: e.clientY,
+            originScrollLeft: tracksScrollRef.current?.scrollLeft ?? 0,
+            originTrackId: c.trackId,
+            items: dragClips.map((cl) => ({
+              id: cl.id,
+              trackId: cl.trackId,
+              startMs: cl.startMs,
+              durationMs: cl.durationMs,
+              el: cl.id === c.id ? clipEl : elById?.get(cl.id) ?? null,
+            })),
+            minStart,
+            lastDtMs: 0,
+            lastTargetTrackId: c.trackId,
+            lastStartMs: c.startMs,
+            lastDurationMs: c.durationMs,
+            rafPending: false,
+            snapTargets: timelineActionsRef.current.collectSnapTargets(dragIdSet),
+            originRowEl: canSwitchTrack ? originRowEl : null,
+            scrollerRect,
+            bodyOriginY,
+            originLaneTop: originLane ? originLane.top : 0,
+            lanes,
+            canSwitchTrack,
+            ghostTrack: 'none',
+            appliedGhostTrack: 'none',
+          }
+          return
+        }
+      }
+
+      setActiveTrackId(trackId)
+      lastPointerRef.current = { x: e.clientX, y: e.clientY }
+      const scroller = tracksScrollRef.current
+      const { scrollerRect, bodyOriginY, lanes } = timelineActionsRef.current.captureLaneGeometry()
+      const trackRows = new Map<string, { top: number; bottom: number }>()
+      for (const lane of lanes) {
+        trackRows.set(lane.id, {
+          top: bodyOriginY + lane.top + 6,
+          bottom: bodyOriginY + lane.bottom - 6,
+        })
+      }
+      const clipElMap = new Map<string, HTMLElement>()
+      if (scroller) {
+        const domClips = scroller.querySelectorAll<HTMLElement>('[data-clip-id]')
+        for (let i = 0; i < domClips.length; i++) {
+          const id = domClips[i].dataset.clipId
+          if (id) clipElMap.set(id, domClips[i])
+        }
+      }
+      marqueeRef.current = {
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startContentX: scrollerRect && scroller ? e.clientX - scrollerRect.left + scroller.scrollLeft : 0,
+        startContentY: scrollerRect && scroller ? e.clientY - scrollerRect.top + scroller.scrollTop : 0,
+        curClientX: e.clientX,
+        curClientY: e.clientY,
+        laneEl: e.currentTarget,
+        additive: e.ctrlKey || e.metaKey || e.shiftKey,
+        active: false,
+        rafPending: false,
+        scrollerRect,
+        bodyOriginY,
+        trackRows,
+        hoveredIds: new Set<string>(),
+        clipElMap,
+      }
+    },
+    onLaneContextMenu: (e: ReactMouseEvent<HTMLDivElement>, trackId: string) => {
+      e.preventDefault()
+      e.stopPropagation()
+      const target = e.target as HTMLElement | null
+      const clipEl = target?.closest<HTMLElement>('[data-clip-id]')
+      if (clipEl) {
+        const clipId = clipEl.dataset.clipId
+        const c = clipId ? clipByIdRef.current.get(clipId) : undefined
+        if (c) {
+          if (!selectedClipIdsRef.current.includes(c.id)) {
+            setSelectedClipIds([c.id])
+          }
+          setActiveTrackId(c.trackId)
+          setCtxMenu({
+            x: e.clientX,
+            y: e.clientY,
+            kind: 'clip',
+            trackId: c.trackId,
+            clipId: c.id,
+            clickMs: playheadRef.current,
+          })
+          return
+        }
+      }
+      const rect = e.currentTarget.getBoundingClientRect()
+      const clickMs = Math.max(0, Math.round((((e.clientX - rect.left) / pxPerSecRef.current) * 1000) / 10) * 10)
+      setActiveTrackId(trackId)
+      setCtxMenu({
+        x: e.clientX,
+        y: e.clientY,
+        kind: 'lane',
+        trackId,
+        clickMs,
+      })
+    },
   }
 
   const timelineContent = useMemo(
@@ -3968,432 +4476,22 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             <div className="mk-ghost-track-lane" style={{ width: timelineWidth, backgroundSize: `${pxPerSec}px 100%` }} />
           </div>
 
-          {project.tracks.map((tr) => {
-            const boundCount = tr.targetIds?.length ?? 0
-            const trackClips = clipsByTrack.get(tr.id) ?? []
-            return (
-              <div
-                key={tr.id}
-                className="mk-track-row"
-                style={{ minWidth: timelineWidth + 216 }}
-              >
-                <div
-                  className={`mk-track-meta ${activeTrackId === tr.id ? 'active-track' : ''}`}
-                  onClick={() => setActiveTrackId(tr.id)}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    setActiveTrackId(tr.id)
-                    setCtxMenu({
-                      x: e.clientX,
-                      y: e.clientY,
-                      kind: 'track',
-                      trackId: tr.id,
-                      clickMs: playheadRef.current,
-                    })
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-                    {renamingTrackId === tr.id ? (
-                      <input
-                        className="mk-input"
-                        autoFocus
-                        value={trackNameDraft}
-                        onChange={(e) => setTrackNameDraft(e.target.value)}
-                        onClick={(e) => e.stopPropagation()}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            timelineActionsRef.current.commitTrackRename(tr.id, trackNameDraft)
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault()
-                            timelineActionsRef.current.cancelTrackRename()
-                          }
-                        }}
-                        onBlur={() => timelineActionsRef.current.commitTrackRename(tr.id, trackNameDraft)}
-                        style={{ flex: 1, minWidth: 0, height: 20, fontSize: 11, padding: '0 5px' }}
-                      />
-                    ) : (
-                      <span
-                        title="双击重命名轨道"
-                        onDoubleClick={(e) => {
-                          e.stopPropagation()
-                          timelineActionsRef.current.startRenameTrack(tr.id, tr.name)
-                        }}
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: 500,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          cursor: 'text',
-                        }}
-                      >
-                        {tr.name}
-                      </span>
-                    )}
-                    {tr.kind === 'fixture' && (
-                      <button
-                        type="button"
-                        className="mk-btn sm"
-                        style={{ height: 18, padding: '0 5px', fontSize: 10 }}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          if (tr.targetIds && tr.targetIds.length > 0) {
-                            timelineActionsRef.current.onSelectedIdsChange([...tr.targetIds])
-                            timelineActionsRef.current.onToast(`已选中 ${tr.targetIds.length} 盏轨道绑定灯具`)
-                          }
-                        }}
-                      >
-                        {boundCount} 盏
-                      </button>
-                    )}
-                  </div>
-
-                  <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-                    {tr.kind === 'fixture' ? (
-                      <button
-                        type="button"
-                        className="mk-btn sm"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          timelineActionsRef.current.bindSelectedToTrack(tr.id)
-                        }}
-                      >
-                        <Link2 size={11} strokeWidth={1.5} />
-                        绑定已选
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="mk-btn sm"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          timelineActionsRef.current.addSceneClipToTrack(tr.id)
-                        }}
-                      >
-                        <Plus size={11} strokeWidth={1.75} />
-                        快照
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className={`mk-btn sm ${tr.muted ? 'danger' : ''}`}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        timelineActionsRef.current.toggleTrackMute(tr.id)
-                      }}
-                    >
-                      {tr.muted ? '已静音' : '静音'}
-                    </button>
-                    <button
-                      type="button"
-                      className="mk-btn sm danger"
-                      title="删除轨道"
-                      style={{ padding: '0 6px', marginLeft: 'auto' }}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        timelineActionsRef.current.deleteTrack(tr.id)
-                      }}
-                    >
-                      <Trash2 size={12} strokeWidth={1.5} />
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  className="mk-track-lane"
-                  data-track-lane-id={tr.id}
-                  data-track-kind={tr.kind}
-                  style={{ width: timelineWidth, backgroundSize: `${pxPerSec}px 100%` }}
-                  onMouseDown={(e) => {
-                    if (e.button !== 0) return
-                    setActiveTrackId(tr.id)
-                    lastPointerRef.current = { x: e.clientX, y: e.clientY }
-                    const scroller = tracksScrollRef.current
-                    const { scrollerRect, bodyOriginY, lanes } = timelineActionsRef.current.captureLaneGeometry()
-                    const trackRows = new Map<string, { top: number; bottom: number }>()
-                    for (const lane of lanes) {
-                      trackRows.set(lane.id, {
-                        top: bodyOriginY + lane.top + 6,
-                        bottom: bodyOriginY + lane.bottom - 6,
-                      })
-                    }
-                    marqueeRef.current = {
-                      startClientX: e.clientX,
-                      startClientY: e.clientY,
-                      startContentX: scrollerRect && scroller ? e.clientX - scrollerRect.left + scroller.scrollLeft : 0,
-                      startContentY: scrollerRect && scroller ? e.clientY - scrollerRect.top + scroller.scrollTop : 0,
-                      curClientX: e.clientX,
-                      curClientY: e.clientY,
-                      laneEl: e.currentTarget,
-                      additive: e.ctrlKey || e.metaKey || e.shiftKey,
-                      active: false,
-                      rafPending: false,
-                      scrollerRect,
-                      bodyOriginY,
-                      trackRows,
-                      hoveredIds: new Set<string>(),
-                    }
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    const rect = e.currentTarget.getBoundingClientRect()
-                    const clickMs = Math.max(0, Math.round((((e.clientX - rect.left) / pxPerSec) * 1000) / 10) * 10)
-                    setActiveTrackId(tr.id)
-                    setCtxMenu({
-                      x: e.clientX,
-                      y: e.clientY,
-                      kind: 'lane',
-                      trackId: tr.id,
-                      clickMs,
-                    })
-                  }}
-                >
-                  {trackClips.map(({ clip: c, sortedKfs }) => {
-                    const left = (c.startMs / 1000) * pxPerSec
-                    const width = Math.max(3, (c.durationMs / 1000) * pxPerSec)
-                    const clipRight = left + width
-                    const isSelected = selectedClipSet.has(c.id)
-                    if (clipRight < viewRange.startPx || left > viewRange.endPx) {
-                      if (!isSelected) return null
-                    }
-                    const isCompact = width < 28
-                    const isMicro = width < 12
-                    const isLocked = c.kind === 'patch' && c.locked !== false
-                    return (
-                      <div
-                        key={c.id}
-                        data-clip-id={c.id}
-                        className={`mk-clip ${c.kind === 'scene' ? 'scene' : ''} ${
-                          isSelected ? 'selected' : ''
-                        } ${sortedKfs.length > 0 ? 'has-kf' : ''} ${
-                          isCompact ? 'compact' : ''
-                        } ${isMicro ? 'micro' : ''}`}
-                        style={{
-                          left,
-                          width,
-                          borderColor: c.colorTag || undefined,
-                        }}
-                        onMouseDown={(e) => {
-                          if (e.button !== 0) return
-                          e.stopPropagation()
-                          let nextIds = selectedClipIdsRef.current
-                          if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                            nextIds = nextIds.includes(c.id)
-                              ? nextIds.filter((x) => x !== c.id)
-                              : [...nextIds, c.id]
-                            setSelectedClipIds(nextIds)
-                          } else if (!nextIds.includes(c.id)) {
-                            nextIds = [c.id]
-                            setSelectedClipIds(nextIds)
-                          }
-                          setActiveTrackId(c.trackId)
-                          setPreviewMode('timeline')
-                          const dragIds = nextIds.includes(c.id) ? nextIds : [c.id]
-                          const dragClips = projectRef.current.clips.filter((cl) => dragIds.includes(cl.id))
-                          const canSwitchTrack =
-                            dragClips.length > 0 && dragClips.every((cl) => cl.trackId === c.trackId)
-                          lastPointerRef.current = { x: e.clientX, y: e.clientY }
-                          const { scrollerRect, bodyOriginY, lanes } = timelineActionsRef.current.captureLaneGeometry()
-                          const originLane = lanes.find((l) => l.id === c.trackId)
-                          const originRowEl = e.currentTarget.closest<HTMLElement>('.mk-track-row')
-                          if (canSwitchTrack && originRowEl) {
-                            originRowEl.classList.add('has-dragging-clip')
-                          }
-                          dragClipRef.current = {
-                            primaryId: c.id,
-                            kind: c.kind,
-                            mode: 'move',
-                            originX: e.clientX,
-                            originY: e.clientY,
-                            originScrollLeft: tracksScrollRef.current?.scrollLeft ?? 0,
-                            originTrackId: c.trackId,
-                            items: dragClips.map((cl) => ({
-                              id: cl.id,
-                              trackId: cl.trackId,
-                              startMs: cl.startMs,
-                              durationMs: cl.durationMs,
-                              el: tracksScrollRef.current?.querySelector<HTMLElement>(
-                                `[data-clip-id="${cl.id}"]`,
-                              ) ?? null,
-                            })),
-                            lastDtMs: 0,
-                            lastTargetTrackId: c.trackId,
-                            lastStartMs: c.startMs,
-                            lastDurationMs: c.durationMs,
-                            rafPending: false,
-                            snapTargets: timelineActionsRef.current.collectSnapTargets(new Set(dragIds)),
-                            originRowEl: canSwitchTrack ? originRowEl : null,
-                            scrollerRect,
-                            bodyOriginY,
-                            originLaneTop: originLane ? originLane.top : 0,
-                            lanes,
-                            canSwitchTrack,
-                            ghostTrack: 'none',
-                            appliedGhostTrack: 'none',
-                          }
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault()
-                          e.stopPropagation()
-                          if (!selectedClipIdsRef.current.includes(c.id)) {
-                            setSelectedClipIds([c.id])
-                          }
-                          setActiveTrackId(c.trackId)
-                          setCtxMenu({
-                            x: e.clientX,
-                            y: e.clientY,
-                            kind: 'clip',
-                            trackId: c.trackId,
-                            clipId: c.id,
-                            clickMs: playheadRef.current,
-                          })
-                        }}
-                      >
-                        <div
-                          className="mk-clip-handle-left"
-                          onMouseDown={(e) => {
-                            if (e.button !== 0) return
-                            e.stopPropagation()
-                            setSelectedClipIds([c.id])
-                            lastPointerRef.current = { x: e.clientX, y: e.clientY }
-                            dragClipRef.current = {
-                              primaryId: c.id,
-                              kind: c.kind,
-                              mode: 'resize-left',
-                              originX: e.clientX,
-                              originY: e.clientY,
-                              originScrollLeft: tracksScrollRef.current?.scrollLeft ?? 0,
-                              originTrackId: c.trackId,
-                              items: [
-                                {
-                                  id: c.id,
-                                  trackId: c.trackId,
-                                  startMs: c.startMs,
-                                  durationMs: c.durationMs,
-                                  el: tracksScrollRef.current?.querySelector<HTMLElement>(
-                                    `[data-clip-id="${c.id}"]`,
-                                  ) ?? null,
-                                },
-                              ],
-                              lastDtMs: 0,
-                              lastTargetTrackId: c.trackId,
-                              lastStartMs: c.startMs,
-                              lastDurationMs: c.durationMs,
-                              rafPending: false,
-                              snapTargets: timelineActionsRef.current.collectSnapTargets(new Set([c.id])),
-                              originRowEl: null,
-                              scrollerRect: null,
-                              bodyOriginY: 24,
-                              originLaneTop: 0,
-                              lanes: [],
-                              canSwitchTrack: false,
-                              ghostTrack: 'none',
-                              appliedGhostTrack: 'none',
-                            }
-                          }}
-                        />
-                        <div className="mk-clip-body">
-                          {isLocked && (
-                            <Lock size={10} strokeWidth={1.7} style={{ flexShrink: 0, marginRight: 4, opacity: 0.85 }} />
-                          )}
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                            {c.label}
-                          </span>
-                        </div>
-                        {sortedKfs.map((kf) => {
-                          const pct =
-                            c.durationMs > 0
-                              ? Math.max(0, Math.min(100, (kf.offsetMs / c.durationMs) * 100))
-                              : 0
-                          const isAtPlayhead =
-                            Math.abs(c.startMs + kf.offsetMs - playheadMs) <= KEYFRAME_HIT_TOLERANCE_MS
-                          const kfTitle = `${formatMs(c.startMs + kf.offsetMs)} · ${summarizeKeyframeElements(kf.patch)}`
-                          return (
-                            <span
-                              key={kf.id}
-                              className={`mk-kf-diamond ${isAtPlayhead ? 'active' : ''}`}
-                              style={{ left: `${pct}%` }}
-                              title={kfTitle}
-                              onMouseDown={(e) => {
-                                if (e.button !== 0) return
-                                e.stopPropagation()
-                                setSelectedClipIds([c.id])
-                                setActiveTrackId(c.trackId)
-                                setPreviewMode('timeline')
-                                lastPointerRef.current = { x: e.clientX, y: e.clientY }
-                                e.currentTarget.classList.add('is-dragging')
-                                dragKeyframeRef.current = {
-                                  clipId: c.id,
-                                  kfId: kf.id,
-                                  el: e.currentTarget,
-                                  originX: e.clientX,
-                                  originScrollLeft: tracksScrollRef.current?.scrollLeft ?? 0,
-                                  originOffsetMs: kf.offsetMs,
-                                  durationMs: c.durationMs,
-                                  clipStartMs: c.startMs,
-                                  lastOffsetMs: kf.offsetMs,
-                                  moved: false,
-                                  rafPending: false,
-                                  snapTargets: timelineActionsRef.current.collectSnapTargets(undefined, `${c.id}:${kf.id}`),
-                                }
-                              }}
-                            />
-                          )
-                        })}
-                        <div
-                          className="mk-clip-handle"
-                          onMouseDown={(e) => {
-                            if (e.button !== 0) return
-                            e.stopPropagation()
-                            setSelectedClipIds([c.id])
-                            lastPointerRef.current = { x: e.clientX, y: e.clientY }
-                            dragClipRef.current = {
-                              primaryId: c.id,
-                              kind: c.kind,
-                              mode: 'resize',
-                              originX: e.clientX,
-                              originY: e.clientY,
-                              originScrollLeft: tracksScrollRef.current?.scrollLeft ?? 0,
-                              originTrackId: c.trackId,
-                              items: [
-                                {
-                                  id: c.id,
-                                  trackId: c.trackId,
-                                  startMs: c.startMs,
-                                  durationMs: c.durationMs,
-                                  el: tracksScrollRef.current?.querySelector<HTMLElement>(
-                                    `[data-clip-id="${c.id}"]`,
-                                  ) ?? null,
-                                },
-                              ],
-                              lastDtMs: 0,
-                              lastTargetTrackId: c.trackId,
-                              lastStartMs: c.startMs,
-                              lastDurationMs: c.durationMs,
-                              rafPending: false,
-                              snapTargets: timelineActionsRef.current.collectSnapTargets(new Set([c.id])),
-                              originRowEl: null,
-                              scrollerRect: null,
-                              bodyOriginY: 24,
-                              originLaneTop: 0,
-                              lanes: [],
-                              canSwitchTrack: false,
-                              ghostTrack: 'none',
-                              appliedGhostTrack: 'none',
-                            }
-                          }}
-                        />
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            )
-          })}
+          {project.tracks.map((tr) => (
+            <TimelineTrackRow
+              key={tr.id}
+              track={tr}
+              trackClips={clipsByTrack.get(tr.id) ?? EMPTY_INDEXED_CLIPS}
+              selectedIds={selectedIdsByTrack.get(tr.id) ?? EMPTY_SELECTED_IDS}
+              isActiveTrack={activeTrackId === tr.id}
+              isRenaming={renamingTrackId === tr.id}
+              renameDraft={renamingTrackId === tr.id ? trackNameDraft : ''}
+              timelineWidth={timelineWidth}
+              pxPerSec={pxPerSec}
+              viewStartPx={viewRange.startPx}
+              viewEndPx={viewRange.endPx}
+              actionsRef={trackRowActionsRef}
+            />
+          ))}
 
           <div
             ref={ghostTrackBottomRef}
@@ -4417,9 +4515,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       timelineWidth,
       pxPerSec,
       viewRange,
-      selectedClipSet,
+      selectedIdsByTrack,
       activeTrackId,
-      playheadMs,
       activeBeats,
       manualBeatSet,
       timelineMarkers,
@@ -4804,6 +4901,34 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           <span ref={timecodeRef} className="tabular" style={{ fontSize: 12.5, fontWeight: 600 }}>
             {formatMs(playheadMs)} / {formatMs(project.durationMs)}
           </span>
+
+          <div className="mk-nudge-group" role="group" aria-label="现场同步微调">
+            {([-100, -50, -10] as const).map((d) => (
+              <button
+                key={d}
+                type="button"
+                className="mk-nudge-btn tabular"
+                title={`退后 ${Math.abs(d)} ms`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void handleNudgeMs(d)}
+              >
+                {d}
+              </button>
+            ))}
+            <span className="mk-nudge-unit">ms</span>
+            {([10, 50, 100] as const).map((d) => (
+              <button
+                key={d}
+                type="button"
+                className="mk-nudge-btn tabular"
+                title={`前进 ${d} ms`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void handleNudgeMs(d)}
+              >
+                +{d}
+              </button>
+            ))}
+          </div>
 
           <input
             ref={scrubberRef}

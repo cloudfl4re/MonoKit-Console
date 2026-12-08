@@ -2,7 +2,7 @@ import type { LightingState, ShowFrameEvent, UdpFramePayload } from '../types/mo
 
 type UdpListener = (frame: UdpFramePayload) => void
 type ShowFrameListener = (ev: ShowFrameEvent) => void
-type ShowTimeListener = (timeMs: number, playing: boolean) => void
+type ShowTimeListener = (timeMs: number, playing: boolean, reset?: boolean) => void
 
 const udpListeners = new Set<UdpListener>()
 const showFrameListeners = new Set<ShowFrameListener>()
@@ -40,7 +40,7 @@ export const liveFrameBus = {
       fn(ev)
     }
     for (const fn of showTimeListeners) {
-      fn(ev.timeMs, ev.playing)
+      fn(ev.timeMs, ev.playing, ev.reset)
     }
   },
 

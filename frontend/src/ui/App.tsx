@@ -519,12 +519,24 @@ export function App() {
   }, [reduceMotion])
 
   useEffect(() => {
+    const isMenuPreventKey = (e: KeyboardEvent) =>
+      e.key === 'Alt' ||
+      e.code === 'AltLeft' ||
+      e.code === 'AltRight' ||
+      e.key === 'ContextMenu' ||
+      (e.key === 'F10' && !e.ctrlKey && !e.metaKey) ||
+      (e.altKey && (e.code === 'Space' || e.key === ' '))
+
     const blockWheelZoom = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) {
+      if (e.ctrlKey || e.metaKey || e.altKey) {
         e.preventDefault()
       }
     }
     const blockKeyZoom = (e: KeyboardEvent) => {
+      if (isMenuPreventKey(e)) {
+        e.preventDefault()
+        return
+      }
       if (!(e.ctrlKey || e.metaKey)) return
       if (
         e.key === '+' ||
@@ -542,14 +554,34 @@ export function App() {
         e.preventDefault()
       }
     }
+    const blockMenuKeyUp = (e: KeyboardEvent) => {
+      if (isMenuPreventKey(e)) {
+        e.preventDefault()
+      }
+    }
+    const blockContextMenu = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null
+      if (
+        t &&
+        (isTextEntryElement(t) ||
+          (t.tagName === 'INPUT' && ((t as HTMLInputElement).type || '').toLowerCase() === 'number'))
+      ) {
+        return
+      }
+      e.preventDefault()
+    }
     const blockGesture = (e: Event) => e.preventDefault()
     window.addEventListener('wheel', blockWheelZoom, { passive: false })
     window.addEventListener('keydown', blockKeyZoom, { capture: true })
+    window.addEventListener('keyup', blockMenuKeyUp, { capture: true })
+    window.addEventListener('contextmenu', blockContextMenu)
     window.addEventListener('gesturestart', blockGesture, { passive: false })
     window.addEventListener('gesturechange', blockGesture, { passive: false })
     return () => {
       window.removeEventListener('wheel', blockWheelZoom)
       window.removeEventListener('keydown', blockKeyZoom, { capture: true })
+      window.removeEventListener('keyup', blockMenuKeyUp, { capture: true })
+      window.removeEventListener('contextmenu', blockContextMenu)
       window.removeEventListener('gesturestart', blockGesture)
       window.removeEventListener('gesturechange', blockGesture)
     }
@@ -673,16 +705,7 @@ export function App() {
         : 'mk-view-enter'
 
   return (
-    <div
-      className="mk-shell"
-      onContextMenu={(e) => {
-        const t = e.target as HTMLElement | null
-        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) {
-          return
-        }
-        e.preventDefault()
-      }}
-    >
+    <div className="mk-shell">
       <header className="mk-topbar">
         <div className="mk-brand">
           <img src="/monoprism.png" alt="MonoPrism" className="mk-brand-logo" />
