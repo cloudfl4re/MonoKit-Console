@@ -3,6 +3,7 @@ package app
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -137,16 +138,44 @@ func (s *ShowService) ExportProject(ctx context.Context, proj show.ShowProject) 
 		dstPath += ".mkpack"
 	}
 
-	projBytes, err := json.MarshalIndent(proj, "", "  ")
-	if err != nil {
-		return "", err
-	}
+	exportProj := compactProjectForExport(proj)
 
 	if strings.EqualFold(filepath.Ext(dstPath), ".json") {
+		projBytes, err := json.Marshal(exportProj)
+		if err != nil {
+			return "", err
+		}
 		if err := os.WriteFile(dstPath, projBytes, 0o644); err != nil {
 			return "", err
 		}
 		return dstPath, nil
+	}
+
+	var (
+		mediaEntryKey  string
+		mediaPath      string
+		transcodedMP3  []byte
+	)
+	if exportProj.Audio != nil && exportProj.Audio.MediaKey != "" {
+		if resolved := s.resolveMediaPath(exportProj.Audio.MediaKey); resolved != "" {
+			mediaPath = resolved
+			baseKey := filepath.Base(exportProj.Audio.MediaKey)
+			if mp3Bytes, ok := transcodeAudioForExport(resolved); ok {
+				transcodedMP3 = mp3Bytes
+				mediaEntryKey = replaceExtToMP3(baseKey)
+				exportProj.Audio.MediaKey = mediaEntryKey
+				if exportProj.Audio.FileName != "" {
+					exportProj.Audio.FileName = replaceExtToMP3(exportProj.Audio.FileName)
+				}
+			} else {
+				mediaEntryKey = baseKey
+			}
+		}
+	}
+
+	projBytes, err := json.Marshal(exportProj)
+	if err != nil {
+		return "", err
 	}
 
 	outFile, err := os.Create(dstPath)
@@ -154,8 +183,14 @@ func (s *ShowService) ExportProject(ctx context.Context, proj show.ShowProject) 
 		return "", err
 	}
 	zw := zip.NewWriter(outFile)
+	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+		return flate.NewWriter(out, flate.BestCompression)
+	})
 
-	pw, err := zw.Create("project.json")
+	pw, err := zw.CreateHeader(&zip.FileHeader{
+		Name:   "project.json",
+		Method: zip.Deflate,
+	})
 	if err != nil {
 		_ = zw.Close()
 		_ = outFile.Close()
@@ -167,15 +202,22 @@ func (s *ShowService) ExportProject(ctx context.Context, proj show.ShowProject) 
 		return "", err
 	}
 
-	if proj.Audio != nil && proj.Audio.MediaKey != "" {
-		if mediaPath := s.resolveMediaPath(proj.Audio.MediaKey); mediaPath != "" {
+	if mediaEntryKey != "" {
+		if len(transcodedMP3) > 0 {
+			hdr := &zip.FileHeader{
+				Name:   "media/" + mediaEntryKey,
+				Method: zip.Store,
+			}
+			if mw, createErr := zw.CreateHeader(hdr); createErr == nil {
+				_, _ = mw.Write(transcodedMP3)
+			}
+		} else if mediaPath != "" {
 			if mf, openErr := os.Open(mediaPath); openErr == nil {
-				baseKey := filepath.Base(proj.Audio.MediaKey)
 				hdr := &zip.FileHeader{
-					Name:   "media/" + baseKey,
+					Name:   "media/" + mediaEntryKey,
 					Method: zip.Store,
 				}
-				if strings.EqualFold(filepath.Ext(baseKey), ".wav") {
+				if strings.EqualFold(filepath.Ext(mediaEntryKey), ".wav") {
 					hdr.Method = zip.Deflate
 				}
 				if mw, createErr := zw.CreateHeader(hdr); createErr == nil {
@@ -372,6 +414,7 @@ func (s *ShowService) importProjectFromPath(srcPath string) (*show.ShowProject, 
 	if proj.Clips == nil {
 		proj.Clips = []show.TimelineClip{}
 	}
+	restoreCompactedProject(&proj)
 
 	saved, err := s.store.SaveProject(proj)
 	if err != nil {

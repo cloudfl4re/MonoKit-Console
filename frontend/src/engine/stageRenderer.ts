@@ -21,6 +21,10 @@ import { createPlacementNode, loadOpticsMap, type FixtureRig } from './pixelMode
 export type CameraPreset = 'front' | 'top' | 'left' | 'right' | 'reset'
 export type RenderMode = 'vanilla' | 'clay'
 
+export type SelectionOverlay =
+  | { kind: 'box'; x1: number; y1: number; x2: number; y2: number }
+  | { kind: 'lasso'; points: Array<{ x: number; y: number }> }
+
 export interface TelemetryStats {
   fps: number
   drawCalls: number
@@ -408,8 +412,13 @@ export class StageRenderer {
   private cameraDirty = false
   private lastCameraSaveAt = 0
 
-  private dragging: 'orbit' | 'pan' | null = null
+  private dragging: 'orbit' | 'pan' | 'box' | 'lasso' | null = null
   private dragStart = { x: 0, y: 0 }
+  private selectOriginLocal = { x: 0, y: 0 }
+  private selectAdditive = false
+  private lassoPoints: Array<{ x: number; y: number }> = []
+  private multiSelectMode = false
+  private lassoMode = false
   private movedDist = 0
   private keys = new Set<string>()
 
@@ -424,6 +433,8 @@ export class StageRenderer {
   private currentFps = 60
 
   private onSelectCb?: (id: string, additive: boolean) => void
+  private onSelectManyCb?: (ids: string[], additive: boolean) => void
+  private onSelectionOverlayCb?: (overlay: SelectionOverlay | null) => void
   private onTelemetryCb?: (stats: TelemetryStats) => void
   private telemetryTimer = 0
   private generation = 0
@@ -432,11 +443,15 @@ export class StageRenderer {
     container: HTMLElement,
     opts?: {
       onSelectFixture?: (id: string, additive: boolean) => void
+      onSelectFixtures?: (ids: string[], additive: boolean) => void
+      onSelectionOverlay?: (overlay: SelectionOverlay | null) => void
       onTelemetry?: (stats: TelemetryStats) => void
     },
   ) {
     this.container = container
     this.onSelectCb = opts?.onSelectFixture
+    this.onSelectManyCb = opts?.onSelectFixtures
+    this.onSelectionOverlayCb = opts?.onSelectionOverlay
     this.onTelemetryCb = opts?.onTelemetry
 
     this.scene = new THREE.Scene()
@@ -564,7 +579,12 @@ export class StageRenderer {
     if (paused) {
       this.saveCameraState(true)
       this.keys.clear()
+      if (this.dragging === 'box' || this.dragging === 'lasso') {
+        this.onSelectionOverlayCb?.(null)
+      }
       this.dragging = null
+      this.lassoPoints = []
+      this.updateCursor()
       if (this.rafId) {
         cancelAnimationFrame(this.rafId)
         this.rafId = 0
@@ -596,6 +616,26 @@ export class StageRenderer {
       if (inst.selectionBox) {
         inst.selectionBox.visible = this.selectedIds.has(inst.liveId)
       }
+    }
+  }
+
+  setMultiSelectMode(enabled: boolean) {
+    this.multiSelectMode = enabled
+  }
+
+  setLassoMode(enabled: boolean) {
+    this.lassoMode = enabled
+    this.updateCursor()
+  }
+
+  private updateCursor() {
+    const el = this.renderer.domElement
+    if (this.dragging === 'orbit' || this.dragging === 'pan') {
+      el.style.cursor = 'grabbing'
+    } else if (this.dragging === 'box' || this.dragging === 'lasso' || this.lassoMode) {
+      el.style.cursor = 'crosshair'
+    } else {
+      el.style.cursor = ''
     }
   }
 
@@ -1676,6 +1716,15 @@ export class StageRenderer {
 
   private handleKeyboardMove(dtSec: number) {
     if (this.keys.size === 0) return
+    const allowShiftDescent = this.dragging !== 'pan' && this.dragging !== 'box' && this.dragging !== 'lasso'
+    const hasW = this.keys.has('KeyW')
+    const hasS = this.keys.has('KeyS')
+    const hasD = this.keys.has('KeyD')
+    const hasA = this.keys.has('KeyA')
+    const hasE = this.keys.has('KeyE')
+    const hasDown = this.keys.has('KeyQ') || (allowShiftDescent && this.keys.has('ShiftLeft'))
+    if (!hasW && !hasS && !hasD && !hasA && !hasE && !hasDown) return
+
     const speed = Math.max(6, this.distance * 0.65) * dtSec
     const forward = new THREE.Vector3()
     this.camera.getWorldDirection(forward)
@@ -1683,12 +1732,12 @@ export class StageRenderer {
     if (forward.lengthSq() > 1e-6) forward.normalize()
     const right = new THREE.Vector3().crossVectors(forward, UP_Y).normalize()
 
-    if (this.keys.has('KeyW')) this.desiredTarget.addScaledVector(forward, speed)
-    if (this.keys.has('KeyS')) this.desiredTarget.addScaledVector(forward, -speed)
-    if (this.keys.has('KeyD')) this.desiredTarget.addScaledVector(right, speed)
-    if (this.keys.has('KeyA')) this.desiredTarget.addScaledVector(right, -speed)
-    if (this.keys.has('KeyE')) this.desiredTarget.y += speed
-    if (this.keys.has('KeyQ') || this.keys.has('ShiftLeft')) this.desiredTarget.y -= speed
+    if (hasW) this.desiredTarget.addScaledVector(forward, speed)
+    if (hasS) this.desiredTarget.addScaledVector(forward, -speed)
+    if (hasD) this.desiredTarget.addScaledVector(right, speed)
+    if (hasA) this.desiredTarget.addScaledVector(right, -speed)
+    if (hasE) this.desiredTarget.y += speed
+    if (hasDown) this.desiredTarget.y -= speed
     this.cameraDirty = true
   }
 
@@ -1738,16 +1787,49 @@ export class StageRenderer {
     el.tabIndex = 0
     el.style.outline = 'none'
 
+    const toLocalPoint = (clientX: number, clientY: number) => {
+      const rect = el.getBoundingClientRect()
+      return {
+        x: Math.max(0, Math.min(rect.width, clientX - rect.left)),
+        y: Math.max(0, Math.min(rect.height, clientY - rect.top)),
+      }
+    }
+
+    const cancelInteraction = () => {
+      if (this.dragging === 'box' || this.dragging === 'lasso') {
+        this.onSelectionOverlayCb?.(null)
+      }
+      this.dragging = null
+      this.lassoPoints = []
+      this.keys.clear()
+      this.updateCursor()
+    }
+
     const onPointerDown = (e: PointerEvent) => {
       el.focus()
       this.dragStart = { x: e.clientX, y: e.clientY }
       this.movedDist = 0
-      if (e.button === 2 || (e.button === 0 && e.shiftKey) || e.button === 1) {
+      if (e.button === 1 || (e.button === 2 && e.shiftKey)) {
         this.dragging = 'pan'
-      } else if (e.button === 0) {
+      } else if (e.button === 2) {
         this.dragging = 'orbit'
+      } else if (e.button === 0) {
+        e.preventDefault()
+        const local = toLocalPoint(e.clientX, e.clientY)
+        this.selectOriginLocal = local
+        this.selectAdditive = this.multiSelectMode || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey
+        if (this.lassoMode) {
+          this.dragging = 'lasso'
+          this.lassoPoints = [local]
+        } else {
+          this.dragging = 'box'
+          this.lassoPoints = []
+        }
+      } else {
+        return
       }
       el.setPointerCapture(e.pointerId)
+      this.updateCursor()
     }
 
     const onPointerMove = (e: PointerEvent) => {
@@ -1760,7 +1842,8 @@ export class StageRenderer {
       if (this.dragging === 'orbit') {
         this.desiredYaw -= dx * 0.0065
         this.desiredPitch = Math.max(-1.42, Math.min(1.48, this.desiredPitch + dy * 0.0065))
-      } else {
+        this.cameraDirty = true
+      } else if (this.dragging === 'pan') {
         const panScale = this.distance * 0.0014
         const fwd = new THREE.Vector3()
         this.camera.getWorldDirection(fwd)
@@ -1768,16 +1851,70 @@ export class StageRenderer {
         const camUp = new THREE.Vector3().crossVectors(right, fwd).normalize()
         this.desiredTarget.addScaledVector(right, -dx * panScale)
         this.desiredTarget.addScaledVector(camUp, dy * panScale)
+        this.cameraDirty = true
+      } else if (this.dragging === 'box') {
+        if (this.movedDist >= 5) {
+          const cur = toLocalPoint(e.clientX, e.clientY)
+          this.onSelectionOverlayCb?.({
+            kind: 'box',
+            x1: this.selectOriginLocal.x,
+            y1: this.selectOriginLocal.y,
+            x2: cur.x,
+            y2: cur.y,
+          })
+        }
+      } else if (this.dragging === 'lasso') {
+        if (this.movedDist >= 5) {
+          const cur = toLocalPoint(e.clientX, e.clientY)
+          const last = this.lassoPoints[this.lassoPoints.length - 1]
+          if (!last || Math.hypot(cur.x - last.x, cur.y - last.y) >= 4) {
+            this.lassoPoints.push(cur)
+            this.onSelectionOverlayCb?.({
+              kind: 'lasso',
+              points: [...this.lassoPoints],
+            })
+          }
+        }
       }
-      this.cameraDirty = true
     }
 
     const onPointerUp = (e: PointerEvent) => {
-      if (this.dragging === 'orbit' && this.movedDist < 5 && e.button === 0) {
-        this.pickFixtureAt(e.clientX, e.clientY, e.ctrlKey || e.shiftKey)
+      const mode = this.dragging
+      if ((mode === 'box' || mode === 'lasso') && e.button === 0) {
+        this.onSelectionOverlayCb?.(null)
+        const additive =
+          this.selectAdditive || this.multiSelectMode || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey
+        if (this.movedDist < 5) {
+          this.pickFixtureAt(e.clientX, e.clientY, additive)
+        } else if (mode === 'box') {
+          const end = toLocalPoint(e.clientX, e.clientY)
+          this.selectFixturesInBox(this.selectOriginLocal.x, this.selectOriginLocal.y, end.x, end.y, additive)
+        } else {
+          const end = toLocalPoint(e.clientX, e.clientY)
+          const last = this.lassoPoints[this.lassoPoints.length - 1]
+          if (!last || Math.hypot(end.x - last.x, end.y - last.y) >= 2) {
+            this.lassoPoints.push(end)
+          }
+          if (this.lassoPoints.length >= 3) {
+            this.selectFixturesInLasso(this.lassoPoints, additive)
+          } else {
+            this.pickFixtureAt(e.clientX, e.clientY, additive)
+          }
+        }
       }
       this.dragging = null
-      this.saveCameraState(true)
+      this.lassoPoints = []
+      this.updateCursor()
+      if (mode === 'orbit' || mode === 'pan') {
+        this.saveCameraState(true)
+      }
+      if (el.hasPointerCapture(e.pointerId)) {
+        el.releasePointerCapture(e.pointerId)
+      }
+    }
+
+    const onPointerCancel = (e: PointerEvent) => {
+      cancelInteraction()
       if (el.hasPointerCapture(e.pointerId)) {
         el.releasePointerCapture(e.pointerId)
       }
@@ -1794,6 +1931,10 @@ export class StageRenderer {
     const onContextMenu = (e: MouseEvent) => e.preventDefault()
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' || e.key === ' ') return
+      if (e.key === 'Alt') {
+        e.preventDefault()
+        return
+      }
       this.keys.add(e.code)
     }
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1805,10 +1946,12 @@ export class StageRenderer {
     el.addEventListener('pointerdown', onPointerDown)
     el.addEventListener('pointermove', onPointerMove)
     el.addEventListener('pointerup', onPointerUp)
+    el.addEventListener('pointercancel', onPointerCancel)
     el.addEventListener('wheel', onWheel, { passive: false })
     el.addEventListener('contextmenu', onContextMenu)
     el.addEventListener('keydown', onKeyDown)
     el.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', cancelInteraction)
 
     const ro = new ResizeObserver(() => {
       this.syncSize()
@@ -1819,10 +1962,12 @@ export class StageRenderer {
       el.removeEventListener('pointerdown', onPointerDown)
       el.removeEventListener('pointermove', onPointerMove)
       el.removeEventListener('pointerup', onPointerUp)
+      el.removeEventListener('pointercancel', onPointerCancel)
       el.removeEventListener('wheel', onWheel)
       el.removeEventListener('contextmenu', onContextMenu)
       el.removeEventListener('keydown', onKeyDown)
       el.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', cancelInteraction)
       ro.disconnect()
     }
   }
@@ -1849,6 +1994,84 @@ export class StageRenderer {
     } else if (!additive) {
       this.onSelectCb?.('', false)
     }
+  }
+
+  private collectFixturesByScreenPredicate(predicate: (sx: number, sy: number) => boolean): string[] {
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return []
+    this.camera.updateMatrixWorld()
+    const proj = new THREE.Vector3()
+    const hits = new Set<string>()
+    for (const inst of this.instances.values()) {
+      if (!inst.liveId) continue
+      proj.set(inst.bx + 0.5, inst.by + 0.5, inst.bz + 0.5).project(this.camera)
+      if (proj.z < -1 || proj.z > 1) continue
+      const sx = (proj.x * 0.5 + 0.5) * rect.width
+      const sy = (-proj.y * 0.5 + 0.5) * rect.height
+      if (predicate(sx, sy)) {
+        hits.add(inst.liveId)
+      }
+    }
+    return Array.from(hits)
+  }
+
+  private emitBatchSelection(ids: string[], additive: boolean) {
+    if (this.onSelectManyCb) {
+      this.onSelectManyCb(ids, additive)
+      return
+    }
+    if (ids.length === 0) {
+      if (!additive) this.onSelectCb?.('', false)
+      return
+    }
+    if (!additive) {
+      this.onSelectCb?.(ids[0], false)
+      for (let i = 1; i < ids.length; i++) {
+        this.onSelectCb?.(ids[i], true)
+      }
+    } else {
+      for (const id of ids) {
+        this.onSelectCb?.(id, true)
+      }
+    }
+  }
+
+  private selectFixturesInBox(x1: number, y1: number, x2: number, y2: number, additive: boolean) {
+    const minX = Math.min(x1, x2)
+    const maxX = Math.max(x1, x2)
+    const minY = Math.min(y1, y2)
+    const maxY = Math.max(y1, y2)
+    const ids = this.collectFixturesByScreenPredicate(
+      (sx, sy) => sx >= minX && sx <= maxX && sy >= minY && sy <= maxY,
+    )
+    this.emitBatchSelection(ids, additive)
+  }
+
+  private selectFixturesInLasso(points: ReadonlyArray<{ x: number; y: number }>, additive: boolean) {
+    let minX = Infinity
+    let maxX = -Infinity
+    let minY = Infinity
+    let maxY = -Infinity
+    for (const pt of points) {
+      if (pt.x < minX) minX = pt.x
+      if (pt.x > maxX) maxX = pt.x
+      if (pt.y < minY) minY = pt.y
+      if (pt.y > maxY) maxY = pt.y
+    }
+    const ids = this.collectFixturesByScreenPredicate((sx, sy) => {
+      if (sx < minX || sx > maxX || sy < minY || sy > maxY) return false
+      let inside = false
+      for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+        const xi = points[i].x
+        const yi = points[i].y
+        const xj = points[j].x
+        const yj = points[j].y
+        const intersect = yi > sy !== yj > sy && sx < ((xj - xi) * (sy - yi)) / (yj - yi) + xi
+        if (intersect) inside = !inside
+      }
+      return inside
+    })
+    this.emitBatchSelection(ids, additive)
   }
 
   dispose() {

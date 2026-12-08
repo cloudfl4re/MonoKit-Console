@@ -582,6 +582,47 @@ export function App() {
     [isStandalonePreview, activeSceneName, stageId, renderMode],
   )
 
+  const handleSelectFixturesFrom3D = useCallback(
+    (ids: string[], additive: boolean) => {
+      setSelectedIds((prev) => {
+        const unique = Array.from(new Set(ids.filter(Boolean)))
+        let next: string[]
+        if (!additive) {
+          next = unique
+        } else if (unique.length === 0) {
+          next = prev
+        } else {
+          const prevSet = new Set(prev)
+          const allSelected = unique.every((id) => prevSet.has(id))
+          if (allSelected) {
+            const drop = new Set(unique)
+            next = prev.filter((id) => !drop.has(id))
+          } else {
+            const merged = [...prev]
+            for (const id of unique) {
+              if (!prevSet.has(id)) {
+                prevSet.add(id)
+                merged.push(id)
+              }
+            }
+            next = merged
+          }
+        }
+        if (isStandalonePreview && hasBridge()) {
+          void WindowAPI.syncPreview({
+            source: 'preview',
+            activeScene: activeSceneName,
+            selectedIds: next,
+            stageId,
+            renderMode,
+          })
+        }
+        return next
+      })
+    },
+    [isStandalonePreview, activeSceneName, stageId, renderMode],
+  )
+
   if (isStandalonePreview) {
     return (
       <div className="mk-shell">
@@ -595,6 +636,7 @@ export function App() {
           snapshot={snapshot}
           selectedIds={selectedIds}
           onSelectFixture={handleSelectFixtureFrom3D}
+          onSelectFixtures={handleSelectFixturesFrom3D}
           renderMode={renderMode}
           onRenderModeChange={setRenderMode}
           status={status}
@@ -737,6 +779,7 @@ export function App() {
               selectedIds={selectedIds}
               onSelectedIdsChange={setSelectedIds}
               onSelectFixtureFrom3D={handleSelectFixtureFrom3D}
+              onSelectFixturesFrom3D={handleSelectFixturesFrom3D}
               stageId={stageId}
               onStageIdChange={(nextStage) => {
                 setStageId(nextStage)
@@ -783,6 +826,7 @@ export function App() {
               selectedIds={selectedIds}
               onSelectedIdsChange={setSelectedIds}
               onSelectFixtureFrom3D={handleSelectFixtureFrom3D}
+              onSelectFixturesFrom3D={handleSelectFixturesFrom3D}
               stageId={stageId}
               renderMode={renderMode}
               onRenderModeChange={setRenderMode}

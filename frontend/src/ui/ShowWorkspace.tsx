@@ -94,6 +94,7 @@ interface ShowWorkspaceProps {
   selectedIds: string[]
   onSelectedIdsChange: (ids: string[]) => void
   onSelectFixtureFrom3D: (id: string, additive: boolean) => void
+  onSelectFixturesFrom3D: (ids: string[], additive: boolean) => void
   stageId: string
   renderMode: RenderMode
   onRenderModeChange: (m: RenderMode) => void
@@ -258,6 +259,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   selectedIds,
   onSelectedIdsChange,
   onSelectFixtureFrom3D,
+  onSelectFixturesFrom3D,
   stageId,
   renderMode,
   onRenderModeChange,
@@ -288,6 +290,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   const [previewMode, setPreviewMode] = useState<'timeline' | 'staging'>('timeline')
   const [playBusy, setPlayBusy] = useState(false)
   const playBusyRef = useRef(false)
+  const [exportBusy, setExportBusy] = useState(false)
+  const exportBusyRef = useRef(false)
   const [draft, setDraft] = useState<CuePatch>(() => createDefaultDraftPatch())
   const draftRef = useRef<CuePatch>(draft)
   draftRef.current = draft
@@ -2071,6 +2075,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           marqueeBoxRef.current.style.display = 'none'
         }
         clearHoverStates()
+        const hadSelectedClips = selectedClipIdsRef.current.length > 0
         if (m.active) {
           const hits: string[] = []
           const scroller = tracksScrollRef.current
@@ -2092,8 +2097,16 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             for (const h of hits) set.add(h)
             return Array.from(set)
           })
+          if (!m.additive && hits.length === 0 && hadSelectedClips) {
+            timelineActionsRef.current.onSelectedIdsChange([])
+          }
         } else {
-          if (!m.additive) setSelectedClipIds([])
+          if (!m.additive) {
+            setSelectedClipIds([])
+            if (hadSelectedClips) {
+              timelineActionsRef.current.onSelectedIdsChange([])
+            }
+          }
           const rect = m.laneEl.getBoundingClientRect()
           seekToMs(((e.clientX - rect.left) / pxPerSecRef.current) * 1000, true)
         }
@@ -3675,10 +3688,13 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }
 
   const handleExportProject = async () => {
+    if (exportBusyRef.current) return
     if (!hasBridge()) {
       onToast('仅桌面端支持导出')
       return
     }
+    exportBusyRef.current = true
+    setExportBusy(true)
     try {
       if (autoSaveTimerRef.current !== null) {
         window.clearTimeout(autoSaveTimerRef.current)
@@ -3692,6 +3708,9 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       onToast(`已导出演出：${fileName}`)
     } catch (err) {
       onToast(err instanceof Error ? err.message : '导出失败')
+    } finally {
+      exportBusyRef.current = false
+      setExportBusy(false)
     }
   }
 
@@ -3912,7 +3931,19 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             </div>
           </div>
 
-          <div ref={tracksBodyRef} className="mk-tracks-body" style={{ minWidth: timelineWidth + 216 }}>
+          <div
+            ref={tracksBodyRef}
+            className="mk-tracks-body"
+            style={{ minWidth: timelineWidth + 216 }}
+            onMouseDown={(e) => {
+              if (e.button !== 0 || e.target !== e.currentTarget) return
+              if (e.ctrlKey || e.metaKey || e.shiftKey) return
+              if (selectedClipIdsRef.current.length > 0) {
+                setSelectedClipIds([])
+                timelineActionsRef.current.onSelectedIdsChange([])
+              }
+            }}
+          >
             {visibleBeats.map((b) => (
               <div
                 key={`bl-${b.ms}`}
@@ -4544,7 +4575,12 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           <Upload size={13} strokeWidth={1.5} />
           {COPY.show.importProject}
         </button>
-        <button type="button" className="mk-btn sm" onClick={() => void handleExportProject()}>
+        <button
+          type="button"
+          className="mk-btn sm"
+          disabled={exportBusy}
+          onClick={() => void handleExportProject()}
+        >
           <Download size={13} strokeWidth={1.5} />
           {COPY.show.exportProject}
         </button>
@@ -4718,6 +4754,10 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             selectedIds={selectedIds}
             onSelectFixture={(id, additive) => {
               onSelectFixtureFrom3D(id, additive)
+              if (!playback?.playing) setPreviewMode('staging')
+            }}
+            onSelectFixtures={(ids, additive) => {
+              onSelectFixturesFrom3D(ids, additive)
               if (!playback?.playing) setPreviewMode('staging')
             }}
             renderMode={renderMode}
@@ -5044,7 +5084,18 @@ export const ShowWorkspace = memo(function ShowWorkspace({
         </div>
 
         {/* Multi-Track Scroll Area */}
-        <div ref={tracksScrollRef} className="mk-tracks-scroll">
+        <div
+          ref={tracksScrollRef}
+          className="mk-tracks-scroll"
+          onMouseDown={(e) => {
+            if (e.button !== 0 || e.target !== e.currentTarget) return
+            if (e.ctrlKey || e.metaKey || e.shiftKey) return
+            if (selectedClipIdsRef.current.length > 0) {
+              setSelectedClipIds([])
+              timelineActionsRef.current.onSelectedIdsChange([])
+            }
+          }}
+        >
           <div ref={marqueeBoxRef} className="mk-marquee-box" style={{ display: 'none' }} />
           <div ref={snapGuideRef} className="mk-snap-guide" style={{ display: 'none' }} />
           {timelineContent}

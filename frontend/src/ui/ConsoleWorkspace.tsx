@@ -27,6 +27,7 @@ interface ConsoleWorkspaceProps {
   selectedIds: string[]
   onSelectedIdsChange: (ids: string[]) => void
   onSelectFixtureFrom3D: (id: string, additive: boolean) => void
+  onSelectFixturesFrom3D: (ids: string[], additive: boolean) => void
   stageId: string
   onStageIdChange: (id: string) => void
   renderMode: RenderMode
@@ -94,6 +95,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
   selectedIds,
   onSelectedIdsChange,
   onSelectFixtureFrom3D,
+  onSelectFixturesFrom3D,
   stageId,
   onStageIdChange,
   renderMode,
@@ -522,6 +524,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
           optimisticOverrides={optimisticOverrides}
           selectedIds={selectedIds}
           onSelectFixture={onSelectFixtureFrom3D}
+          onSelectFixtures={onSelectFixturesFrom3D}
           renderMode={renderMode}
           onRenderModeChange={onRenderModeChange}
           status={status}
