@@ -52,7 +52,7 @@ func (s *Store) List() ([]SceneSummary, error) {
 			continue
 		}
 		var doc SceneDocument
-		if err := json.Unmarshal(raw, &doc); err != nil || doc.Version < 1 || doc.Name == "" || doc.Atlas.File == "" {
+		if err := json.Unmarshal(raw, &doc); err != nil || doc.Version < 1 || doc.Name == "" || doc.Fixtures == nil {
 			continue
 		}
 		info, _ := entry.Info()

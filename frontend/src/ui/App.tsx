@@ -30,6 +30,7 @@ type MainTab = 'console' | 'show' | 'connection'
 type TabDirection = 'right' | 'left' | 'none'
 
 const TAB_ORDER: MainTab[] = ['console', 'show', 'connection']
+const playerNameCollator = new Intl.Collator('en', { sensitivity: 'base' })
 
 function sameList(a: string[], b: string[]): boolean {
   if (a.length !== b.length) return false
@@ -419,11 +420,22 @@ export function App() {
   useEffect(() => {
     if (!hasBridge()) return
 
+    const receiveSnapshot = (snap: Snapshot) => {
+      if (!snap?.players?.length) {
+        setSnapshot(snap)
+        return
+      }
+      setSnapshot({
+        ...snap,
+        players: [...snap.players].sort((a, b) => playerNameCollator.compare(a.id, b.id)),
+      })
+    }
+
     void ConsoleAPI.getSettings().then(setSettings).catch(() => {})
     void ConsoleAPI.getStatus().then(setStatus).catch(() => {})
     void ConsoleAPI.getSnapshot()
       .then((snap) => {
-        if (snap) setSnapshot(snap)
+        if (snap) receiveSnapshot(snap)
       })
       .catch(() => {})
     void ShowAPI.getPlayback().then(setPlayback).catch(() => {})
@@ -442,7 +454,7 @@ export function App() {
 
     const offs = [
       AppEvents.onStatus(setStatus),
-      AppEvents.onSnapshot(setSnapshot),
+      AppEvents.onSnapshot(receiveSnapshot),
       AppEvents.onUdpFrame((f) => liveFrameBus.publishUdpFrame(f)),
       AppEvents.onScenesUpdated((list) => setScenes(list ?? [])),
       AppEvents.onSceneNotice((newest) => {

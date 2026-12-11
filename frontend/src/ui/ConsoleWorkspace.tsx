@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronRight, Plus, RotateCcw, Save, X, Zap } from 'lucide-react'
 import { COPY } from '../copy/strings'
 import { ConsoleAPI } from '../bridge/mygo'
@@ -114,38 +114,36 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
   const [groupInput, setGroupInput] = useState('')
   const [renameInput, setRenameInput] = useState('')
   const [optimisticTick, setOptimisticTick] = useState(0)
-  const [liveTick, setLiveTick] = useState(0)
-  const liveThrottleRef = useRef<number | null>(null)
-  const lastLiveTickAtRef = useRef(0)
+  const [liveVersion, setLiveVersion] = useState(() => liveFrameBus.getUdpStateVersion())
+  const lastLiveVersionRef = useRef(liveVersion)
 
   useEffect(() => {
     if (!active) return
+    let timer: number | undefined
+    let lastRefreshAt = 0
     const flush = () => {
-      liveThrottleRef.current = null
-      lastLiveTickAtRef.current = performance.now()
-      setLiveTick((t) => t + 1)
+      timer = undefined
+      const version = liveFrameBus.getUdpStateVersion()
+      if (version === lastLiveVersionRef.current) return
+      lastLiveVersionRef.current = version
+      lastRefreshAt = performance.now()
+      setLiveVersion(version)
     }
-    return liveFrameBus.subscribeUdp(() => {
-      const elapsed = performance.now() - lastLiveTickAtRef.current
-      if (elapsed >= 150) {
-        if (liveThrottleRef.current !== null) {
-          window.clearTimeout(liveThrottleRef.current)
-          liveThrottleRef.current = null
-        }
+    flush()
+    const unsubscribe = liveFrameBus.subscribeUdp(() => {
+      if (timer !== undefined || liveFrameBus.getUdpStateVersion() === lastLiveVersionRef.current) return
+      const delay = 150 - (performance.now() - lastRefreshAt)
+      if (delay <= 0) {
         flush()
-      } else if (liveThrottleRef.current === null) {
-        liveThrottleRef.current = window.setTimeout(flush, Math.max(20, 150 - elapsed))
+      } else {
+        timer = window.setTimeout(flush, delay)
       }
     })
-  }, [active])
-
-  useEffect(() => {
     return () => {
-      if (liveThrottleRef.current !== null) {
-        window.clearTimeout(liveThrottleRef.current)
-      }
+      unsubscribe()
+      window.clearTimeout(timer)
     }
-  }, [])
+  }, [active])
   const splitRef = useRef<HTMLDivElement | null>(null)
   const [resizing, setResizing] = useState(false)
   const optimisticRef = useRef<Map<string, { patch: Record<string, unknown>; expiresAt: number }>>(
@@ -200,10 +198,10 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
     onSelectedIdsChange(restored)
   }
 
-  const updateKindSelection = (ids: string[]) => {
+  const updateKindSelection = useCallback((ids: string[]) => {
     tabSelectedRef.current[activeKind] = ids
     onSelectedIdsChange(ids)
-  }
+  }, [activeKind, onSelectedIdsChange])
 
   const stages = snapshot?.stages ?? []
   const effectiveStageId = stageId || stages[0]?.id || ''
@@ -243,10 +241,15 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
     return { groupNames, groupsMap, ungrouped }
   }, [kindFixtures])
 
-  const selectedInKind = useMemo(() => {
-    const set = new Set(selectedIds)
-    return kindFixtures.filter((f) => set.has(f.id))
-  }, [kindFixtures, selectedIds])
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const selectedInKind = useMemo(
+    () => kindFixtures.filter((f) => selectedIdSet.has(f.id)),
+    [kindFixtures, selectedIdSet],
+  )
+  const toggleFixtureSelection = useCallback((id: string) => {
+    updateKindSelection(selectedIdSet.has(id) ? selectedIds.filter((value) => value !== id) : [...selectedIds, id])
+  }, [selectedIds, selectedIdSet, updateKindSelection])
+  const focusFixture = useCallback((id: string) => updateKindSelection([id]), [updateKindSelection])
 
   const scheduleOptimisticCleanup = () => {
     if (optimisticCleanTimerRef.current !== null) {
@@ -295,7 +298,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
   const primaryLiveState: LightingState | null = useMemo(() => {
     if (!primaryFixture) return null
     return getLiveState(primaryFixture)
-  }, [primaryFixture, liveTick, optimisticTick])
+  }, [primaryFixture, liveVersion, optimisticTick])
 
   const optimisticOverrides: Record<string, LightingState> | null = useMemo(() => {
     const now = Date.now()
@@ -312,7 +315,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
       count++
     }
     return count > 0 ? out : null
-  }, [optimisticTick, snapshot?.fixtures, liveTick])
+  }, [optimisticTick, snapshot?.fixtures, liveVersion])
 
   const stageScenes = useMemo(() => {
     const all = snapshot?.scenes ?? []
@@ -508,6 +511,22 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
       : eff?.flow
         ? 'FLOW'
         : 'STEADY'
+
+  const renderFixtureRow = (fixture: Fixture) => {
+    const live = getLiveState(fixture)
+    return (
+      <FixtureRow
+        key={fixture.id}
+        id={fixture.id}
+        name={fixture.name}
+        enabled={live.enabled}
+        color={live.enabled ? live.color : 0}
+        checked={selectedIdSet.has(fixture.id)}
+        onToggleCheck={toggleFixtureSelection}
+        onFocus={focusFixture}
+      />
+    )
+  }
 
   return (
     <div ref={splitRef} className="mk-split">
@@ -740,7 +759,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
               {groupedSidebar.groupNames.map((gName) => {
                 const members = groupedSidebar.groupsMap.get(gName) ?? []
                 const collapsed = !!collapsedGroups[gName]
-                const selectedCount = members.filter((m) => selectedIds.includes(m.id)).length
+                const selectedCount = members.filter((m) => selectedIdSet.has(m.id)).length
                 const allIn = members.length > 0 && selectedCount === members.length
                 const someIn = selectedCount > 0 && selectedCount < members.length
                 const toggleGroupSelection = () => {
@@ -789,44 +808,14 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                     </div>
                     <div className={`mk-accordion ${collapsed ? 'collapsed' : ''}`}>
                       <div className="mk-accordion-inner">
-                        {members.map((f) => (
-                          <FixtureRow
-                            key={f.id}
-                            fixture={f}
-                            live={getLiveState(f)}
-                            checked={selectedIds.includes(f.id)}
-                            onToggleCheck={() =>
-                              updateKindSelection(
-                                selectedIds.includes(f.id)
-                                  ? selectedIds.filter((x) => x !== f.id)
-                                  : [...selectedIds, f.id],
-                              )
-                            }
-                            onFocus={() => updateKindSelection([f.id])}
-                          />
-                        ))}
+                        {members.map(renderFixtureRow)}
                       </div>
                     </div>
                   </div>
                 )
               })}
 
-              {groupedSidebar.ungrouped.map((f) => (
-                <FixtureRow
-                  key={f.id}
-                  fixture={f}
-                  live={getLiveState(f)}
-                  checked={selectedIds.includes(f.id)}
-                  onToggleCheck={() =>
-                    updateKindSelection(
-                      selectedIds.includes(f.id)
-                        ? selectedIds.filter((x) => x !== f.id)
-                        : [...selectedIds, f.id],
-                    )
-                  }
-                  onFocus={() => updateKindSelection([f.id])}
-                />
-              ))}
+              {groupedSidebar.ungrouped.map(renderFixtureRow)}
             </div>
           </div>
 
@@ -1632,20 +1621,24 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
   )
 })
 
-function FixtureRow({
-  fixture,
-  live,
+const FixtureRow = memo(function FixtureRow({
+  id,
+  name,
+  enabled,
+  color,
   checked,
   onToggleCheck,
   onFocus,
 }: {
-  fixture: Fixture
-  live: LightingState
+  id: string
+  name: string
+  enabled: boolean
+  color: number
   checked: boolean
-  onToggleCheck: () => void
-  onFocus: () => void
+  onToggleCheck: (id: string) => void
+  onFocus: (id: string) => void
 }) {
-  const hex = `#${(live.color & 0xffffff).toString(16).padStart(6, '0')}`
+  const hex = `#${(color & 0xffffff).toString(16).padStart(6, '0')}`
   return (
     <div
       className={`mk-fixture-item ${checked ? 'selected' : ''}`}
@@ -1654,27 +1647,27 @@ function FixtureRow({
       <input
         type="checkbox"
         checked={checked}
-        onChange={onToggleCheck}
+        onChange={() => onToggleCheck(id)}
         style={{ cursor: 'pointer', flexShrink: 0 }}
       />
       <button
         type="button"
         className="mk-fixture-main"
-        onClick={onFocus}
+        onClick={() => onFocus(id)}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-          <span className="mk-swatch-dot" style={{ background: live.enabled ? hex : '#2c303a' }} />
+          <span className="mk-swatch-dot" style={{ background: enabled ? hex : '#2c303a' }} />
           <span style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {fixture.name}
+            {name}
           </span>
         </div>
         <span
           className="tabular"
-          style={{ fontSize: 11, color: live.enabled ? 'var(--ok)' : 'var(--text-muted)' }}
+          style={{ fontSize: 11, color: enabled ? 'var(--ok)' : 'var(--text-muted)' }}
         >
-          {live.enabled ? '开' : '关'}
+          {enabled ? '开' : '关'}
         </span>
       </button>
     </div>
   )
-}
+})

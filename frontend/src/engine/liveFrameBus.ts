@@ -10,17 +10,29 @@ const showTimeListeners = new Set<ShowTimeListener>()
 
 const latestUdpMap = new Map<string, LightingState>()
 let latestUdpServerTimeMs = 0
+let udpStateVersion = 0
 
 let latestShowStates: Record<string, LightingState> = {}
 let latestShowTimeMs = 0
 let latestShowPlaying = false
 
+function sameFields<T extends object>(previous: T, next: T, ignoredKey?: keyof T): boolean {
+  const keys = Object.keys(next) as (keyof T)[]
+  return keys.length === Object.keys(previous).length &&
+    keys.every((key) => key === ignoredKey || previous[key] === next[key])
+}
+
 export const liveFrameBus = {
   publishUdpFrame(frame: UdpFramePayload) {
     latestUdpServerTimeMs = frame.serverTimeMs
+    let changed = false
     for (const [id, st] of Object.entries(frame.updates)) {
+      const previous = latestUdpMap.get(id)
+      if (previous && sameFields(previous, st, 'effect') && sameFields(previous.effect, st.effect)) continue
       latestUdpMap.set(id, st)
+      changed = true
     }
+    if (changed) udpStateVersion++
     for (const fn of udpListeners) {
       fn(frame)
     }
@@ -73,6 +85,10 @@ export const liveFrameBus = {
 
   getLatestUdpState(id: string): LightingState | undefined {
     return latestUdpMap.get(id)
+  },
+
+  getUdpStateVersion(): number {
+    return udpStateVersion
   },
 
   getUdpSnapshot(): { serverTimeMs: number; map: Map<string, LightingState> } {
