@@ -464,11 +464,8 @@ export async function createPlacementNode(
   const selectBoxes: THREE.Mesh[] = []
   const selectable = !renderKind.startsWith('truss')
 
-  const fixed =
-    renderKind.startsWith('truss') ||
-    renderKind === 'laser' ||
-    renderKind === 'q7' ||
-    renderKind === 'line'
+  const articulated = renderKind === 'profile' || renderKind === 'follow'
+  const fixed = !articulated
   const isPanel = renderKind === 'q7' || renderKind === 'line'
   const pivot: [number, number, number] = raw.pivot || [0, 0.5, 0]
   const neutralTilt = raw.neutralTilt ?? 0

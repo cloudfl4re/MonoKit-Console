@@ -10,12 +10,14 @@ import {
   type TelemetryStats,
 } from '../engine/stageRenderer'
 import { ViewportSkeleton } from './TransitionLoader'
-import type {
-  ConnectionStatus,
-  ExportedSceneSummary,
-  LightingState,
-  SceneDocument,
-  Snapshot,
+import {
+  UNBOUND_PYRO_STAGE,
+  type ConnectionStatus,
+  type ExportedSceneSummary,
+  type LightingState,
+  type PyroPlacement,
+  type SceneDocument,
+  type Snapshot,
 } from '../types/monokit'
 
 interface ViewportPanelProps {
@@ -30,6 +32,10 @@ interface ViewportPanelProps {
   showOverrides?: Record<string, LightingState> | null
   optimisticOverrides?: Record<string, LightingState> | null
   selectedIds: string[]
+  selectedPyroIds?: string[]
+  pyroStageId?: string
+  pyroLayout?: PyroPlacement[]
+  onSelectPyro?: (id: string, additive: boolean) => void
   onSelectFixture: (id: string, additive: boolean) => void
   onSelectFixtures?: (ids: string[], additive: boolean) => void
   renderMode?: RenderMode
@@ -55,6 +61,10 @@ export const ViewportPanel = memo(function ViewportPanel({
   showOverrides = null,
   optimisticOverrides = null,
   selectedIds,
+  selectedPyroIds,
+  pyroStageId,
+  pyroLayout,
+  onSelectPyro,
   onSelectFixture,
   onSelectFixtures,
   renderMode = 'vanilla',
@@ -67,6 +77,8 @@ export const ViewportPanel = memo(function ViewportPanel({
   const mountRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<StageRenderer | null>(null)
   const onSelectFixtureRef = useRef(onSelectFixture)
+  const onSelectPyroRef = useRef(onSelectPyro)
+  onSelectPyroRef.current = onSelectPyro
   onSelectFixtureRef.current = onSelectFixture
   const onSelectFixturesRef = useRef(onSelectFixtures)
   onSelectFixturesRef.current = onSelectFixtures
@@ -95,6 +107,9 @@ export const ViewportPanel = memo(function ViewportPanel({
     showOverrides,
     optimisticOverrides,
     selectedIds,
+    selectedPyroIds,
+    pyroStageId,
+    pyroLayout,
     renderMode,
     beamsVisible,
     multiSelectMode,
@@ -109,6 +124,9 @@ export const ViewportPanel = memo(function ViewportPanel({
     showOverrides,
     optimisticOverrides,
     selectedIds,
+    selectedPyroIds,
+    pyroStageId,
+    pyroLayout,
     renderMode,
     beamsVisible,
     multiSelectMode,
@@ -144,6 +162,7 @@ export const ViewportPanel = memo(function ViewportPanel({
       try {
         renderer = new StageRenderer(el, {
           onSelectFixture: (id, additive) => onSelectFixtureRef.current(id, additive),
+          onSelectPyro: (id, additive) => onSelectPyroRef.current?.(id, additive),
           onSelectFixtures: (ids, additive) => onSelectFixturesRef.current?.(ids, additive),
           onSelectionOverlay: (overlay) => setSelectionOverlay(overlay),
           onTelemetry: (s) => setStats(s),
@@ -160,6 +179,7 @@ export const ViewportPanel = memo(function ViewportPanel({
       renderer.setMultiSelectMode(cur.multiSelectMode)
       renderer.setLassoMode(cur.lassoMode)
       renderer.setSelectedIds(cur.selectedIds)
+      renderer.setSelectedPyroIds(cur.selectedPyroIds ?? [])
       if (cur.useShowBus) {
         const snapShow = liveFrameBus.getShowSnapshot()
         renderer.applyShowFrameEvent({
@@ -167,13 +187,15 @@ export const ViewportPanel = memo(function ViewportPanel({
           playing: snapShow.playing,
           timeMs: snapShow.timeMs,
           changes: snapShow.states,
+          pyroActive: snapShow.pyroActive,
+          pyroCues: snapShow.pyroCues,
         })
       } else {
         renderer.setShowOverrides(cur.showOverrides)
       }
       renderer.setOptimisticOverrides(cur.optimisticOverrides ?? null)
       if (cur.serverTimeMs) renderer.setServerTimeMs(cur.serverTimeMs)
-      renderer.updateSnapshot(cur.snapshot)
+      renderer.updateSnapshot(cur.snapshot, cur.pyroStageId, cur.pyroLayout)
       const udpSnap = liveFrameBus.getUdpSnapshot()
       if (udpSnap.serverTimeMs > 0) {
         renderer.setServerTimeMs(udpSnap.serverTimeMs)
@@ -206,13 +228,20 @@ export const ViewportPanel = memo(function ViewportPanel({
   }, [active, sceneDoc])
 
   useEffect(() => {
-    rendererRef.current?.updateSnapshot(snapshot)
-  }, [snapshot])
+    rendererRef.current?.updateSnapshot(snapshot, pyroStageId, pyroLayout)
+  }, [snapshot, pyroStageId, pyroLayout])
 
   useEffect(() => {
     if (!active) return
     return liveFrameBus.subscribeUdp((frame) => {
       rendererRef.current?.applyUdpFrame(frame)
+    })
+  }, [active])
+
+  useEffect(() => {
+    if (!active) return
+    return liveFrameBus.subscribeLocalPyro((ids, mode, isActive, patch) => {
+      rendererRef.current?.triggerLivePyro(ids, mode, isActive, patch)
     })
   }, [active])
 
@@ -224,6 +253,8 @@ export const ViewportPanel = memo(function ViewportPanel({
       playing: snapShow.playing,
       timeMs: snapShow.timeMs,
       changes: snapShow.states,
+      pyroActive: snapShow.pyroActive,
+      pyroCues: snapShow.pyroCues,
     })
     return liveFrameBus.subscribeShowFrame((ev) => {
       rendererRef.current?.applyShowFrameEvent(ev)
@@ -243,6 +274,10 @@ export const ViewportPanel = memo(function ViewportPanel({
   useEffect(() => {
     rendererRef.current?.setSelectedIds(selectedIds)
   }, [selectedIds])
+
+  useEffect(() => {
+    rendererRef.current?.setSelectedPyroIds(selectedPyroIds ?? [])
+  }, [selectedPyroIds])
 
   useEffect(() => {
     rendererRef.current?.setRenderMode(renderMode)
@@ -308,7 +343,7 @@ export const ViewportPanel = memo(function ViewportPanel({
       )}
       <ViewportSkeleton
         visible={sceneLoading}
-        label={activeSceneName ? `正在载入 ${activeSceneName}` : '正在准备 3D 舞台'}
+        label={activeSceneName ? `载入 ${activeSceneName}` : '准备舞台'}
       />
 
       <div className="mk-viewport-hud">
@@ -332,6 +367,7 @@ export const ViewportPanel = memo(function ViewportPanel({
 
           <button
             type="button"
+            aria-pressed={beamsVisible}
             className={`mk-btn sm ${beamsVisible ? 'active' : ''}`}
             onClick={() => setBeamsVisible((v) => !v)}
           >
@@ -354,12 +390,12 @@ export const ViewportPanel = memo(function ViewportPanel({
           ))}
         </div>
 
-        <div className="mk-hud-group tabular" style={{ fontSize: 11, padding: '3px 6px', gap: 6 }}>
+        <div className="mk-hud-group mk-telemetry tabular">
           <span>{stats.fps} FPS</span>
-          <span style={{ color: 'var(--text-secondary)' }}>{stats.activeBeams}/{stats.fixtureCount} 光束</span>
-          <span style={{ color: 'var(--text-secondary)' }}>
+          <span>{stats.activeBeams} / {stats.fixtureCount} 光束</span>
+          <span>
             {status?.udpState === 'active'
-              ? `UDP ${status.udpRttMs}ms`
+              ? `UDP ${status.udpRttMs} ms`
               : status?.udpState === 'ws_fallback'
                 ? 'WS 回退'
                 : '离线'}
@@ -377,6 +413,7 @@ export const ViewportPanel = memo(function ViewportPanel({
         <div className="mk-hud-group">
           <button
             type="button"
+            aria-pressed={multiSelectMode}
             className={`mk-btn sm ${multiSelectMode ? 'active' : ''}`}
             title={COPY.viewport.multiSelectHint}
             onClick={() => setMultiSelectMode((v) => !v)}
@@ -386,6 +423,7 @@ export const ViewportPanel = memo(function ViewportPanel({
           </button>
           <button
             type="button"
+            aria-pressed={lassoMode}
             className={`mk-btn sm ${lassoMode ? 'active' : ''}`}
             title={COPY.viewport.lassoHint}
             onClick={() => setLassoMode((v) => !v)}
@@ -396,10 +434,15 @@ export const ViewportPanel = memo(function ViewportPanel({
         </div>
       </div>
 
-      {!sceneDoc && stats.fixtureCount === 0 && (
-        <div className="mk-viewport-empty" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <img src="/monoprism.png" alt="MonoPrism" className="mk-empty-logo" />
-          <div style={{ fontWeight: 600 }}>{COPY.viewport.emptyTitle}</div>
+      {!sceneLoading && !sceneDoc && stats.fixtureCount === 0 &&
+        !(snapshot?.pyroDevices ?? pyroLayout)?.some((d) =>
+          pyroStageId === UNBOUND_PYRO_STAGE
+            ? !d.stageId
+            : !pyroStageId || d.stageId === pyroStageId || !d.stageId,
+        ) && (
+        <div className="mk-viewport-empty">
+          <Layers size={18} strokeWidth={1.5} />
+          {COPY.viewport.noSceneLoaded}
         </div>
       )}
     </div>

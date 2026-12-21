@@ -1,18 +1,29 @@
-import type { LightingState, ShowFrameEvent, UdpFramePayload } from '../types/monokit'
+import type {
+  LightingState,
+  PyroAction,
+  PyroCueState,
+  PyroPatch,
+  ShowFrameEvent,
+  UdpFramePayload,
+} from '../types/monokit'
 
 type UdpListener = (frame: UdpFramePayload) => void
 type ShowFrameListener = (ev: ShowFrameEvent) => void
 type ShowTimeListener = (timeMs: number, playing: boolean, reset?: boolean) => void
+type LocalPyroListener = (ids: string[], mode: PyroAction, active: boolean, patch?: PyroPatch) => void
 
 const udpListeners = new Set<UdpListener>()
 const showFrameListeners = new Set<ShowFrameListener>()
 const showTimeListeners = new Set<ShowTimeListener>()
+const localPyroListeners = new Set<LocalPyroListener>()
 
 const latestUdpMap = new Map<string, LightingState>()
 let latestUdpServerTimeMs = 0
 let udpStateVersion = 0
 
 let latestShowStates: Record<string, LightingState> = {}
+let latestPyroActive: Record<string, boolean> = {}
+let latestPyroCues: Record<string, PyroCueState> = {}
 let latestShowTimeMs = 0
 let latestShowPlaying = false
 
@@ -41,6 +52,8 @@ export const liveFrameBus = {
   publishShowFrame(ev: ShowFrameEvent) {
     latestShowTimeMs = ev.timeMs
     latestShowPlaying = ev.playing
+    latestPyroActive = ev.pyroActive ?? {}
+    latestPyroCues = ev.pyroCues ?? {}
     if (ev.reset) {
       latestShowStates = ev.changes ? { ...ev.changes } : {}
     } else if (ev.changes) {
@@ -68,8 +81,12 @@ export const liveFrameBus = {
     states: Record<string, LightingState>,
     timeMs: number,
     playing = false,
+    pyroActive: Record<string, boolean> = {},
+    pyroCues?: Record<string, PyroCueState>,
   ) {
     latestShowStates = states
+    latestPyroActive = pyroActive
+    latestPyroCues = pyroCues ?? {}
     latestShowTimeMs = timeMs
     latestShowPlaying = playing
     const ev: ShowFrameEvent = {
@@ -77,9 +94,17 @@ export const liveFrameBus = {
       playing,
       timeMs,
       changes: states,
+      pyroActive,
+      pyroCues,
     }
     for (const fn of showFrameListeners) {
       fn(ev)
+    }
+  },
+
+  publishLocalPyroTrigger(ids: string[], mode: PyroAction, active: boolean, patch?: PyroPatch) {
+    for (const fn of localPyroListeners) {
+      fn(ids, mode, active, patch)
     }
   },
 
@@ -97,13 +122,24 @@ export const liveFrameBus = {
 
   getShowSnapshot(): {
     states: Record<string, LightingState>
+    pyroActive: Record<string, boolean>
+    pyroCues: Record<string, PyroCueState>
     timeMs: number
     playing: boolean
   } {
     return {
       states: latestShowStates,
+      pyroActive: latestPyroActive,
+      pyroCues: latestPyroCues,
       timeMs: latestShowTimeMs,
       playing: latestShowPlaying,
+    }
+  },
+
+  subscribeLocalPyro(fn: LocalPyroListener): () => void {
+    localPyroListeners.add(fn)
+    return () => {
+      localPyroListeners.delete(fn)
     }
   },
 

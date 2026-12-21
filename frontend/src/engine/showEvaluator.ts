@@ -1,4 +1,12 @@
-import type { ClipKeyframe, CuePatch, LightingState, ShowProject, TimelineClip } from '../types/monokit'
+import type {
+  ClipKeyframe,
+  CuePatch,
+  LightingState,
+  PyroCueState,
+  PyroPatch,
+  ShowProject,
+  TimelineClip,
+} from '../types/monokit'
 
 export interface ShowFixtureItem {
   id: string
@@ -621,8 +629,16 @@ export function applyCuePatch(
   }
 }
 
-export function isPanelFixtureKind(kind?: string): boolean {
-  return kind === 'q7' || kind === 'line'
+export function supportsMotion(kind?: string): boolean {
+  return kind === 'profile' || kind === 'follow' || kind === 'laser'
+}
+
+interface IndexedPyroCue {
+  id: string
+  startMs: number
+  endMs: number
+  hold: boolean
+  patch?: PyroPatch
 }
 
 interface IndexedEvalClip {
@@ -636,6 +652,7 @@ interface ProjectEvalIndex {
   durationMs: number
   buckets: IndexedEvalClip[][]
   extraTargetIds: string[]
+  pyroCues: IndexedPyroCue[]
 }
 
 const projectEvalIndexCache = new WeakMap<ShowProject, ProjectEvalIndex>()
@@ -652,19 +669,33 @@ function getProjectEvalIndex(project: ShowProject): ProjectEvalIndex {
     const tr = project.tracks[i]
     trackOrder.set(tr.id, i)
     trackMap.set(tr.id, tr)
-    if (tr.targetIds) {
+    if (tr.kind === 'fixture' && tr.targetIds) {
       for (const id of tr.targetIds) extraSet.add(id)
     }
   }
 
   const patchClips: IndexedEvalClip[] = []
+  const pyroCues: IndexedPyroCue[] = []
   for (let i = 0; i < project.clips.length; i++) {
     const c = project.clips[i]
+    const tr = trackMap.get(c.trackId)
+    if (c.kind === 'pyro') {
+      if (c.muted || tr?.kind !== 'pyro' || tr.muted) continue
+      const ids = c.targetIds?.length ? c.targetIds : tr.targetIds ?? []
+      const stagger = Math.max(0, c.staggerTicks ?? 0) * 50
+      const hold = c.pyroAction === 'hold' && c.durationMs > 0
+      ids.forEach((id, index) => {
+        const startMs = Math.min(project.durationMs, Math.max(0, c.startMs + index * stagger))
+        const endMs = Math.min(project.durationMs, startMs + c.durationMs)
+        if (!hold || endMs > startMs) pyroCues.push({ id, startMs, endMs, hold, patch: c.pyroPatch })
+      })
+      continue
+    }
+    if (c.kind !== 'patch' || tr?.kind === 'pyro') continue
     if (c.targetIds) {
       for (const id of c.targetIds) extraSet.add(id)
     }
-    const tr = trackMap.get(c.trackId)
-    if (tr?.muted || c.kind !== 'patch') continue
+    if (tr?.muted || c.muted) continue
     const endMs = c.startMs + Math.max(10, c.durationMs)
     if (endMs > dur) dur = endMs
     const targets = c.targetIds && c.targetIds.length > 0 ? c.targetIds : tr?.targetIds ?? []
@@ -699,10 +730,56 @@ function getProjectEvalIndex(project: ShowProject): ProjectEvalIndex {
   const idx: ProjectEvalIndex = {
     durationMs: dur,
     buckets,
+    pyroCues: pyroCues.sort((a, b) => a.startMs - b.startMs),
     extraTargetIds: Array.from(extraSet),
   }
   projectEvalIndexCache.set(project, idx)
   return idx
+}
+
+export function evaluatePyroCuesAt(
+  project: ShowProject,
+  timeMs: number,
+  kinds = project.pyroKinds,
+): Record<string, PyroCueState> {
+  const cues: Record<string, PyroCueState> = {}
+  const holds = new Map<string, { startMs: number; patch?: PyroPatch }>()
+  const holdStops = new Map<string, number>()
+  for (const { id, startMs, endMs, hold, patch } of getProjectEvalIndex(project).pyroCues) {
+    if (startMs > timeMs) break
+    if (!hold) {
+      if (timeMs <= startMs + 350) {
+        cues[id] = { active: true, mode: 'fire', triggerId: startMs, patch }
+      }
+    } else if ((kinds?.[id] ?? project.pyroKinds?.[id]) === 'firework_launcher') {
+      const pulseMs = startMs + Math.floor((timeMs - startMs) / 1000) * 1000
+      if (pulseMs < endMs && timeMs <= pulseMs + 350) {
+        cues[id] = { active: true, mode: 'fire', triggerId: pulseMs, patch }
+      }
+    } else {
+      holds.set(id, { startMs, patch })
+      if (endMs <= timeMs) holdStops.set(id, Math.max(endMs, holdStops.get(id) ?? -1))
+    }
+  }
+  for (const [id, info] of holds) {
+    if (info.startMs >= (holdStops.get(id) ?? -1)) {
+      cues[id] = { active: true, mode: 'hold', patch: info.patch }
+    }
+  }
+  return cues
+}
+
+export function evaluatePyroActiveAt(
+  project: ShowProject,
+  timeMs: number,
+  kinds = project.pyroKinds,
+): Record<string, boolean> {
+  const cues = evaluatePyroCuesAt(project, timeMs, kinds)
+  const active: Record<string, boolean> = {}
+  for (const [id, cue] of Object.entries(cues)) {
+    if (cue.active) active[id] = true
+  }
+  return active
 }
 
 export function evaluateShowProjectAt(
@@ -754,10 +831,11 @@ export function evaluateShowProjectAt(
         next = applyResolvedPatch(next, kfPatch)
       }
       const seq = seqById.get(id) ?? idx
+      const kind = kindById.get(id)
       next.effect = {
         ...next.effect,
         delayTicks: staggerTicks > 0 ? seq * staggerTicks : 0,
-        ...(isPanelFixtureKind(kindById.get(id)) ? { movement: 'STATIC' } : {}),
+        ...(kind && !supportsMotion(kind) ? { movement: 'STATIC' } : {}),
       }
       out[id] = next
     }
@@ -786,7 +864,7 @@ export function evaluateStagingDraft(
     next.effect = {
       ...next.effect,
       delayTicks: staggerTicks > 0 ? seq * staggerTicks : 0,
-      ...(isPanelFixtureKind(f.kind) ? { movement: 'STATIC' } : {}),
+      ...(f.kind && !supportsMotion(f.kind) ? { movement: 'STATIC' } : {}),
     }
     out[f.id] = next
   }

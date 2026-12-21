@@ -1,0 +1,67 @@
+:root {
+  color-scheme: dark;
+  --mk-canvas: #0C0C0C;
+  --mk-deck: #151515;
+  --mk-key: #262422;
+  --mk-key-press: #33302D;
+  --mk-hairline: #3B3634;
+  --mk-hairline-subtle: #242120;
+  --mk-hairline-strong: #544E4B;
+  --mk-ink: #F5F2EC;
+  --mk-secondary: #A39C93;
+  --mk-tertiary: #6B655E;
+  --mk-marking: #FFE50A;
+  --mk-marking-ink: #0C0C0C;
+  --mk-warning: #E5484D;
+  --mk-waveform: #8F887F;
+  --mk-tape: #1E1C1A;
+  --mk-ok: #4CC38A;
+  --mk-cyan: #52C4FF;
+  --mk-waveform-coral: #D96846;
+  --mk-disc: radial-gradient(circle at 38% 32%, #F2EFEA 0%, #C8C3BC 58%, #A8A39C 100%);
+  --mk-disc-edge: #A8A39C;
+  --mk-disc-ink: #0C0C0C;
+  --font-sans: 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'Cascadia Mono', 'SFMono-Regular', Consolas, 'Microsoft YaHei UI', monospace;
+  --mk-panel-radius: 2px;
+  --mk-swatch-radius: 3px;
+  --mk-key-radius: 5px;
+  --mk-pill-radius: 9999px;
+  --mk-float-shadow: 0 5px 14px rgb(0 0 0 / 22%);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --mk-canvas: #EFEBE4;
+  --mk-deck: #E3DED5;
+  --mk-key: #FFFFFF;
+  --mk-key-press: #D8D2C9;
+  --mk-hairline: #CFC8BD;
+  --mk-hairline-subtle: #DAD4CB;
+  --mk-hairline-strong: #B5ADA1;
+  --mk-ink: #151313;
+  --mk-secondary: #5F564E;
+  --mk-tertiary: #958C82;
+  --mk-marking: #B88A00;
+  --mk-marking-ink: #FFFFFF;
+  --mk-warning: #D93D42;
+  --mk-waveform: #706860;
+  --mk-tape: #F8F5EF;
+}
+
+:root, [data-theme] {
+  --bg-void: var(--mk-canvas);
+  --bg-canvas: var(--mk-canvas);
+  --bg-panel: var(--mk-deck);
+  --bg-elevated: var(--mk-key);
+  --bg-hover: var(--mk-key-press);
+  --border-subtle: var(--mk-hairline);
+  --border-strong: var(--mk-hairline-strong);
+  --text-primary: var(--mk-ink);
+  --text-secondary: var(--mk-secondary);
+  --text-muted: var(--mk-tertiary);
+  --accent: var(--mk-marking);
+  --ok: var(--mk-ok);
+  --warn: var(--mk-warning);
+  --danger: var(--mk-warning);
+}

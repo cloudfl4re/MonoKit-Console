@@ -11,12 +11,12 @@ export type BeatAnalysisStatus =
 
 export const BEAT_STATUS_LABELS: Record<BeatAnalysisStatus, string> = {
   idle: '',
-  queued: '等待分析节拍',
-  in_progress: '正在分析节拍',
-  partially_completed: '节拍分析已部分完成',
-  completed: '已分析节拍',
-  failed: '无法分析节拍',
-  stopped: '已停止分析节拍',
+  queued: '排队中',
+  in_progress: '分析中',
+  partially_completed: '部分完成',
+  completed: '已完成',
+  failed: '分析失败',
+  stopped: '已停止',
 }
 
 export interface BeatProgressEvent {
@@ -207,7 +207,7 @@ export async function detectAudioBeats(
   onProgress?.({ status: 'in_progress', percent: 2 })
   const { samples, sampleRate, maxAmp, rms } = downsampleMono(audioBuffer, 11025)
   if (samples.length < 2048 || maxAmp < 1e-4 || rms < 1e-5) {
-    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '该音频无踩点可生成' }
+    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '未识别到节拍' }
   }
 
   const frameSize = 512
@@ -216,7 +216,7 @@ export async function detectAudioBeats(
   const fps = 1 / hopSec
   const numFrames = Math.max(0, Math.floor((samples.length - frameSize) / hopSize) + 1)
   if (numFrames < 32) {
-    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '该音频无踩点可生成' }
+    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '未识别到节拍' }
   }
 
   const halfBins = (frameSize >> 1) + 1
@@ -323,14 +323,14 @@ export async function detectAudioBeats(
   }
   const nStd = Math.sqrt(nSq / numFrames)
   if (nStd < 1e-4) {
-    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '该音频无踩点可生成' }
+    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '未识别到节拍' }
   }
   for (let i = 0; i < numFrames; i++) {
     normOdf[i] /= nStd
     if (normOdf[i] > 1.2) salientCount++
   }
   if (salientCount < 3) {
-    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '该音频无踩点可生成' }
+    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '未识别到节拍' }
   }
 
   onProgress?.({ status: 'in_progress', percent: 80 })
@@ -379,7 +379,7 @@ export async function detectAudioBeats(
   rawVals.sort((a, b) => a - b)
   const medianAcf = rawVals.length > 0 ? rawVals[rawVals.length >> 1] : 0
   if (bestScore <= 0 || rawAcf[bestLag] / Math.max(1e-6, medianAcf) < 1.12) {
-    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '该音频无踩点可生成' }
+    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '未识别到节拍' }
   }
 
   let periodFrames = bestLag
@@ -483,7 +483,7 @@ export async function detectAudioBeats(
   }
 
   if (rawBeats.length < 2) {
-    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '该音频无踩点可生成' }
+    return { status: 'failed', rawBeats: [], beats: [], beatPhase: 0, bpm: 0, message: '未识别到节拍' }
   }
 
   const phaseEnergy = [0, 0, 0, 0]

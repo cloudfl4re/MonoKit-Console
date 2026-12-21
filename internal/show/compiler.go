@@ -1,14 +1,18 @@
 package show
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"monokit-console/internal/protocol"
 )
@@ -1156,38 +1160,47 @@ func defaultBlackoutState() protocol.LightingState {
 		FanAngle:  60.0,
 		Thickness: 0.0625,
 		Effect: protocol.EffectSpec{
-			Movement:         "STATIC",
-			Amplitude:        35.0,
-			Freq:             0.15,
-			RotateSpeed:      4.0,
-			ColorMode:        "MANUAL",
-			HsvSpeed:         3.0,
-			Saturation:       1.0,
-			Value:            1.0,
-			StrobeTicks:      4,
-			BreathePeriod:    3.0,
-			FlowDirection:    "FORWARD",
-			FlowSpeed:        6.0,
-			FlowWidth:        3.0,
-			FlowGap:          2.0,
-			CarouselTicks:    5,
+			Movement:      "STATIC",
+			Amplitude:     35.0,
+			Freq:          0.15,
+			RotateSpeed:   4.0,
+			ColorMode:     "MANUAL",
+			HsvSpeed:      3.0,
+			Saturation:    1.0,
+			Value:         1.0,
+			StrobeTicks:   4,
+			BreathePeriod: 3.0,
+			FlowDirection: "FORWARD",
+			FlowSpeed:     6.0,
+			FlowWidth:     3.0,
+			FlowGap:       2.0,
+			CarouselTicks: 5,
 		},
 	}
 }
 
+type PreparedPyroEvent struct {
+	TimeMs   int64          `json:"timeMs"`
+	DeviceID string         `json:"deviceId"`
+	Action   string         `json:"action"`
+	Patch    map[string]any `json:"patch,omitempty"`
+}
+
 type PreparedShow struct {
-	ProjectID    string
-	Name         string
-	StageID      string
-	DurationMs   int64
-	FixtureKinds map[string]string
-	FixtureSeqs  map[string]int
-	MutedTrack   map[string]bool
-	TrackTargets map[string][]string
-	Clips        []TimelineClip
-	SceneClips   []TimelineClip
-	PatchBuckets [][]int
-	Initial      map[string]protocol.LightingState
+	ProjectID     string
+	Name          string
+	StageID       string
+	DurationMs    int64
+	FixtureKinds  map[string]string
+	FixtureSeqs   map[string]int
+	MutedTrack    map[string]bool
+	TrackTargets  map[string][]string
+	Clips         []TimelineClip
+	SceneClips    []TimelineClip
+	PyroEvents    []PreparedPyroEvent
+	PyroDeviceIDs []string
+	PatchBuckets  [][]int
+	Initial       map[string]protocol.LightingState
 }
 
 func clampFloat(v, lo, hi float64) float64 {
@@ -1255,17 +1268,25 @@ func sanitizeLightingState(s protocol.LightingState) protocol.LightingState {
 	return s
 }
 
-func PrepareShow(proj ShowProject) *PreparedShow {
+func supportsMotion(kind string) bool {
+	return kind == "profile" || kind == "follow" || kind == "laser"
+}
+
+func showDuration(proj ShowProject) int64 {
 	dur := proj.DurationMs
 	if dur <= 0 {
 		dur = 60000
 	}
 	for _, c := range proj.Clips {
-		if end := c.StartMs + c.DurationMs; end > dur {
+		if end := c.StartMs + c.DurationMs; c.Kind != "pyro" && end > dur {
 			dur = end
 		}
 	}
+	return dur
+}
 
+func PrepareShow(proj ShowProject) *PreparedShow {
+	dur := showDuration(proj)
 	mutedTrack := make(map[string]bool, len(proj.Tracks))
 	trackTargets := make(map[string][]string, len(proj.Tracks))
 	trackOrder := make(map[string]int, len(proj.Tracks))
@@ -1310,9 +1331,15 @@ func PrepareShow(proj ShowProject) *PreparedShow {
 
 	initial := make(map[string]protocol.LightingState, len(proj.BaseStates)+len(fixtureKinds))
 	for id, st := range proj.BaseStates {
+		if kind := fixtureKinds[id]; kind != "" && !supportsMotion(kind) {
+			st.Effect.Movement = "STATIC"
+		}
 		initial[id] = sanitizeLightingState(st)
 	}
 	for _, tr := range proj.Tracks {
+		if tr.Kind == "pyro" {
+			continue
+		}
 		for _, id := range tr.TargetIDs {
 			if _, ok := initial[id]; !ok {
 				initial[id] = defaultBlackoutState()
@@ -1320,6 +1347,9 @@ func PrepareShow(proj ShowProject) *PreparedShow {
 		}
 	}
 	for _, c := range clips {
+		if c.Kind == "pyro" {
+			continue
+		}
 		for _, id := range c.TargetIDs {
 			if _, ok := initial[id]; !ok {
 				initial[id] = defaultBlackoutState()
@@ -1334,7 +1364,7 @@ func PrepareShow(proj ShowProject) *PreparedShow {
 	patchBuckets := make([][]int, bucketCount)
 	var sceneClips []TimelineClip
 	for i, c := range clips {
-		if mutedTrack[c.TrackID] {
+		if c.Muted || mutedTrack[c.TrackID] {
 			continue
 		}
 		if c.Kind == "scene" {
@@ -1360,29 +1390,98 @@ func PrepareShow(proj ShowProject) *PreparedShow {
 		}
 	}
 
+	pyroEvents, pyroIDs := preparePyroEvents(proj, clips, trackTargets, mutedTrack, dur)
 	return &PreparedShow{
-		ProjectID:    proj.ID,
-		Name:         proj.Name,
-		StageID:      proj.StageID,
-		DurationMs:   dur,
-		FixtureKinds: fixtureKinds,
-		MutedTrack:   mutedTrack,
-		TrackTargets: trackTargets,
-		Clips:        clips,
-		SceneClips:   sceneClips,
-		PatchBuckets: patchBuckets,
-		Initial:      initial,
+		ProjectID:     proj.ID,
+		Name:          proj.Name,
+		StageID:       proj.StageID,
+		DurationMs:    dur,
+		FixtureKinds:  fixtureKinds,
+		MutedTrack:    mutedTrack,
+		TrackTargets:  trackTargets,
+		Clips:         clips,
+		SceneClips:    sceneClips,
+		PyroEvents:    pyroEvents,
+		PyroDeviceIDs: pyroIDs,
+		PatchBuckets:  patchBuckets,
+		Initial:       initial,
 	}
 }
 
 func EvaluatePreparedAt(p *PreparedShow, tMs int64) (map[string]protocol.LightingState, map[string]int) {
+	desired, groupDelays, _ := evaluatePreparedAtDetailed(p, tMs)
+	return desired, groupDelays
+}
+
+func evaluatePreparedAtDetailed(p *PreparedShow, tMs int64) (map[string]protocol.LightingState, map[string]int, map[string]int) {
+	desired, groupDelays, fixtureStaggers, _ := evaluatePreparedAtWithMeta(p, tMs, -1)
+	return desired, groupDelays, fixtureStaggers
+}
+
+func clipCrossedStep(c TimelineClip, prevMs, tMs int64) bool {
+	if prevMs < 0 {
+		return false
+	}
+	if len(c.Keyframes) == 0 {
+		if c.Easing == "step" {
+			if prevMs < c.StartMs && c.StartMs <= tMs {
+				return true
+			}
+			endAt := c.StartMs + c.DurationMs
+			if c.EndPatch != nil && prevMs < endAt && endAt <= tMs {
+				return true
+			}
+		}
+		return false
+	}
+	defaultEasing := c.Easing
+	if defaultEasing == "" {
+		defaultEasing = "easeInOut"
+	}
+	for i := 1; i < len(c.Keyframes); i++ {
+		kfAt := c.StartMs + c.Keyframes[i].OffsetMs
+		if prevMs < kfAt && kfAt <= tMs {
+			mode := c.Keyframes[i-1].Easing
+			if mode == "" {
+				mode = defaultEasing
+			}
+			if mode == "step" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func shouldSnapTransition(prev protocol.LightingState, hasPrev bool, next protocol.LightingState, isStep bool) bool {
+	if !hasPrev || isStep {
+		return true
+	}
+	if prev.Effect.Strobe != next.Effect.Strobe || next.Effect.Strobe {
+		return true
+	}
+	if prev.Enabled != next.Enabled {
+		if next.Enabled {
+			return next.Intensity > 0.15
+		}
+		return prev.Intensity > 0.15
+	}
+	if prev.BeamCount != next.BeamCount || prev.LaserSheet != next.LaserSheet {
+		return true
+	}
+	return false
+}
+
+func evaluatePreparedAtWithMeta(p *PreparedShow, tMs, prevMs int64) (map[string]protocol.LightingState, map[string]int, map[string]int, map[string]bool) {
 	desired := make(map[string]protocol.LightingState, len(p.Initial))
 	for id, st := range p.Initial {
 		desired[id] = st
 	}
 	groupDelays := make(map[string]int)
+	fixtureStaggers := make(map[string]int)
+	stepInstant := make(map[string]bool)
 	if len(p.PatchBuckets) == 0 {
-		return desired, groupDelays
+		return desired, groupDelays, fixtureStaggers, stepInstant
 	}
 	bucketIdx := int(tMs / 1000)
 	if bucketIdx < 0 {
@@ -1391,6 +1490,7 @@ func EvaluatePreparedAt(p *PreparedShow, tMs int64) (map[string]protocol.Lightin
 		bucketIdx = len(p.PatchBuckets) - 1
 	}
 
+	var staggerOrder []string
 	for _, clipIdx := range p.PatchBuckets[bucketIdx] {
 		c := p.Clips[clipIdx]
 		endMs := c.StartMs + max64(10, c.DurationMs)
@@ -1410,6 +1510,7 @@ func EvaluatePreparedAt(p *PreparedShow, tMs int64) (map[string]protocol.Lightin
 			rawT = clampFloat(float64(localMs)/float64(c.DurationMs), 0, 1)
 		}
 		staggerTicks := evalClipStaggerTicks(c, localMs)
+		crossedStep := clipCrossedStep(c, prevMs, tMs)
 		var rk resolvedKeyframes
 		hasKfs := len(c.Keyframes) > 0
 		if hasKfs {
@@ -1433,19 +1534,31 @@ func EvaluatePreparedAt(p *PreparedShow, tMs int64) (map[string]protocol.Lightin
 					}
 				}
 				next.Effect.DelayTicks = seq * staggerTicks
-				if kind != "" {
-					groupDelays[kind] = staggerTicks
-				}
+				fixtureStaggers[id] = staggerTicks
+				staggerOrder = append(staggerOrder, id)
 			} else {
 				next.Effect.DelayTicks = 0
+				delete(fixtureStaggers, id)
 			}
-			if kind == "q7" || kind == "line" {
+			if kind != "" && !supportsMotion(kind) {
 				next.Effect.Movement = "STATIC"
+			}
+			if crossedStep {
+				stepInstant[id] = true
 			}
 			desired[id] = sanitizeLightingState(next)
 		}
 	}
-	return desired, groupDelays
+	for _, id := range staggerOrder {
+		ticks, ok := fixtureStaggers[id]
+		if !ok || ticks <= 0 {
+			continue
+		}
+		if kind := p.FixtureKinds[id]; kind != "" {
+			groupDelays[kind] = ticks
+		}
+	}
+	return desired, groupDelays, fixtureStaggers, stepInstant
 }
 
 func floorModInt(a, b int) int {
@@ -1583,14 +1696,7 @@ func Compile(proj ShowProject) (*CompiledShow, error) {
 	} else if proj.StepMs < 10 {
 		proj.StepMs = 10
 	}
-	if proj.DurationMs <= 0 {
-		proj.DurationMs = 60000
-	}
-	for _, c := range proj.Clips {
-		if end := c.StartMs + c.DurationMs; end > proj.DurationMs {
-			proj.DurationMs = end
-		}
-	}
+	proj.DurationMs = showDuration(proj)
 
 	mutedTrack := make(map[string]bool, len(proj.Tracks))
 	trackTargets := make(map[string][]string, len(proj.Tracks))
@@ -1628,10 +1734,16 @@ func Compile(proj ShowProject) (*CompiledShow, error) {
 	cur := make(map[string]protocol.LightingState, len(proj.BaseStates))
 	initial := make(map[string]protocol.LightingState, len(proj.BaseStates))
 	for id, st := range proj.BaseStates {
+		if kind := proj.FixtureKinds[id]; kind != "" && !supportsMotion(kind) {
+			st.Effect.Movement = "STATIC"
+		}
 		cur[id] = cloneState(st)
 		initial[id] = cloneState(st)
 	}
 	for _, tr := range proj.Tracks {
+		if tr.Kind == "pyro" {
+			continue
+		}
 		for _, id := range tr.TargetIDs {
 			if _, ok := initial[id]; !ok {
 				def := defaultBlackoutState()
@@ -1641,6 +1753,9 @@ func Compile(proj ShowProject) (*CompiledShow, error) {
 		}
 	}
 	for _, c := range clips {
+		if c.Kind == "pyro" {
+			continue
+		}
 		for _, id := range c.TargetIDs {
 			if _, ok := initial[id]; !ok {
 				def := defaultBlackoutState()
@@ -1669,7 +1784,7 @@ func Compile(proj ShowProject) (*CompiledShow, error) {
 		changed := make(map[string]protocol.LightingState)
 
 		for _, c := range clips {
-			if mutedTrack[c.TrackID] {
+			if c.Muted || mutedTrack[c.TrackID] {
 				continue
 			}
 			if c.Kind == "scene" {
@@ -1713,7 +1828,7 @@ func Compile(proj ShowProject) (*CompiledShow, error) {
 				} else {
 					next.Effect.DelayTicks = 0
 				}
-				if kind := proj.FixtureKinds[id]; kind == "q7" || kind == "line" {
+				if kind := proj.FixtureKinds[id]; kind != "" && !supportsMotion(kind) {
 					next.Effect.Movement = "STATIC"
 				}
 				desired[id] = next
@@ -1746,6 +1861,7 @@ func Compile(proj ShowProject) (*CompiledShow, error) {
 		}
 	}
 
+	pyroEvents, _ := preparePyroEvents(proj, clips, trackTargets, mutedTrack, proj.DurationMs)
 	return &CompiledShow{
 		Format:      "monokit-compiled-show",
 		Version:     1,
@@ -1761,6 +1877,7 @@ func Compile(proj ShowProject) (*CompiledShow, error) {
 		Initial:     initial,
 		Checkpoints: checkpoints,
 		Frames:      frames,
+		PyroEvents:  pyroEvents,
 	}, nil
 }
 
@@ -1772,7 +1889,8 @@ func max64(a, b int64) int64 {
 }
 
 type Store struct {
-	dir string
+	dir    string
+	saveMu sync.Mutex
 }
 
 func NewStore(dir string) (*Store, error) {
@@ -1787,13 +1905,48 @@ func (s *Store) Dir() string {
 }
 
 func sanitizeID(id string) (string, error) {
-	clean := filepath.Base(strings.TrimSpace(id))
+	if strings.ContainsAny(id, `<>:"/\|?*`) || strings.IndexFunc(id, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("invalid show id")
+	}
+	clean := strings.TrimSpace(id)
 	clean = strings.TrimSuffix(clean, ".mkproj.json")
 	clean = strings.TrimSuffix(clean, ".mkshow.json")
-	if clean == "" || clean == "." || clean == ".." {
+	if clean == "" || clean == "." || clean == ".." || !filepath.IsLocal(clean+".mkproj.json") {
 		return "", fmt.Errorf("invalid show id")
 	}
 	return clean, nil
+}
+
+func DecodeProject(raw []byte) (ShowProject, error) {
+	var proj ShowProject
+	if err := json.Unmarshal(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")), &proj); err != nil {
+		return ShowProject{}, err
+	}
+	if proj.BaseStates == nil {
+		proj.BaseStates = make(map[string]protocol.LightingState)
+	}
+	if proj.Tracks == nil {
+		proj.Tracks = []TimelineTrack{}
+	}
+	if proj.Clips == nil {
+		proj.Clips = []TimelineClip{}
+	}
+	for i := range proj.Tracks {
+		if proj.Tracks[i].Kind == "" {
+			proj.Tracks[i].Kind = "fixture"
+		}
+	}
+	for i := range proj.Clips {
+		c := &proj.Clips[i]
+		if c.Kind == "" {
+			if c.SceneID != "" {
+				c.Kind = "scene"
+			} else {
+				c.Kind = "patch"
+			}
+		}
+	}
+	return proj, nil
 }
 
 func (s *Store) ListProjects() ([]ShowProject, error) {
@@ -1810,8 +1963,7 @@ func (s *Store) ListProjects() ([]ShowProject, error) {
 		if err != nil {
 			continue
 		}
-		var proj ShowProject
-		if json.Unmarshal(raw, &proj) == nil {
+		if proj, err := DecodeProject(raw); err == nil {
 			out = append(out, proj)
 		}
 	}
@@ -1821,10 +1973,46 @@ func (s *Store) ListProjects() ([]ShowProject, error) {
 	return out, nil
 }
 
+var importIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+
+func (s *Store) unusedProjectID(id string) (string, error) {
+	next := time.Now().UnixMilli()
+	if !importIDPattern.MatchString(id) || !filepath.IsLocal(id+".mkproj.json") {
+		id = ""
+	}
+	for {
+		if id == "" {
+			id = fmt.Sprintf("show-%d", next)
+			next++
+		}
+		_, err := os.Stat(filepath.Join(s.dir, id+".mkproj.json"))
+		if os.IsNotExist(err) {
+			return id, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		id = ""
+	}
+}
+
+func (s *Store) SaveImportedProject(proj ShowProject) (ShowProject, error) {
+	return s.saveProject(proj, true)
+}
+
 func (s *Store) SaveProject(proj ShowProject) (ShowProject, error) {
+	return s.saveProject(proj, false)
+}
+
+func (s *Store) saveProject(proj ShowProject, importing bool) (ShowProject, error) {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	clean, err := sanitizeID(proj.ID)
-	if err != nil {
-		clean = fmt.Sprintf("show-%d", time.Now().UnixMilli())
+	if importing || err != nil {
+		clean, err = s.unusedProjectID(proj.ID)
+		if err != nil {
+			return proj, err
+		}
 		proj.ID = clean
 	}
 	if proj.Format == "" {
@@ -1845,7 +2033,20 @@ func (s *Store) SaveProject(proj ShowProject) (ShowProject, error) {
 		return proj, err
 	}
 	path := filepath.Join(s.dir, clean+".mkproj.json")
-	return proj, os.WriteFile(path, raw, 0o644)
+	pending, err := os.CreateTemp(s.dir, ".mkproj-*.tmp")
+	if err != nil {
+		return proj, err
+	}
+	defer os.Remove(pending.Name())
+	_, writeErr := pending.Write(raw)
+	closeErr := pending.Close()
+	if writeErr != nil {
+		return proj, writeErr
+	}
+	if closeErr != nil {
+		return proj, closeErr
+	}
+	return proj, os.Rename(pending.Name(), path)
 }
 
 func (s *Store) LoadProject(id string) (*ShowProject, error) {
@@ -1857,8 +2058,8 @@ func (s *Store) LoadProject(id string) (*ShowProject, error) {
 	if err != nil {
 		return nil, err
 	}
-	var proj ShowProject
-	if err := json.Unmarshal(raw, &proj); err != nil {
+	proj, err := DecodeProject(raw)
+	if err != nil {
 		return nil, err
 	}
 	return &proj, nil
@@ -1898,6 +2099,50 @@ func (s *Store) DeleteProject(id string) error {
 	if err != nil {
 		return err
 	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
+	projPath := filepath.Join(s.dir, clean+".mkproj.json")
+	var mediaBase string
+	if raw, readErr := os.ReadFile(projPath); readErr == nil {
+		if proj, decErr := DecodeProject(raw); decErr == nil && proj.Audio != nil {
+			base := filepath.Base(strings.TrimSpace(proj.Audio.MediaKey))
+			if base != "" && base != "." && base != "/" {
+				mediaBase = base
+			}
+		}
+	}
+
 	_ = os.Remove(filepath.Join(s.dir, clean+".mkshow.json"))
-	return os.Remove(filepath.Join(s.dir, clean+".mkproj.json"))
+	if err := os.Remove(projPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if mediaBase != "" && !s.isMediaReferencedLocked(mediaBase) {
+		_ = os.Remove(filepath.Join(s.dir, "media", mediaBase))
+	}
+	return nil
+}
+
+func (s *Store) isMediaReferencedLocked(mediaBase string) bool {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return true
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".mkproj.json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(s.dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		proj, err := DecodeProject(raw)
+		if err != nil || proj.Audio == nil {
+			continue
+		}
+		if filepath.Base(strings.TrimSpace(proj.Audio.MediaKey)) == mediaBase {
+			return true
+		}
+	}
+	return false
 }

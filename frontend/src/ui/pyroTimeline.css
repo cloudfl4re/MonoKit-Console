@@ -1,0 +1,110 @@
+.mk-show-upper,
+.mk-show-lower {
+  --mk-pyro-cue: #e88e48;
+}
+
+.mk-show-domain {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.mk-show-domain > .mk-bar,
+.mk-pyro-staging .mk-bar {
+  padding: 5px 8px;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.mk-show-domain .mk-show-staging {
+  flex: 1;
+  min-height: 0;
+}
+
+.mk-pyro-staging .mk-staging-editor {
+  background: var(--mk-canvas);
+}
+
+.mk-pyro-staging .mk-deck-scroll {
+  flex: 1;
+}
+
+.mk-pyro-staging .mk-staging-selector {
+  overflow-y: auto;
+}
+
+.mk-pyro-staging .mk-staging-selector .mk-sidebar-scroll {
+  min-height: 60px;
+}
+
+.mk-pyro-staging .mk-pyro-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 6px;
+  gap: 4px;
+  border-bottom: 1px solid var(--mk-hairline);
+}
+
+.mk-pyro-staging .mk-pyro-tabs .mk-btn.sm {
+  font-size: 11.5px;
+  padding-inline: 3px;
+  gap: 4px;
+  justify-content: space-evenly;
+}
+
+.mk-pyro-staging .mk-fixture-item,
+.mk-pyro-staging .mk-group-header {
+  width: 100%;
+  justify-content: space-between;
+  color: var(--mk-ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mk-pyro-staging .mk-group-header[aria-pressed="true"] {
+  color: var(--mk-marking);
+}
+
+.mk-pyro-staging .mk-fixture-item:disabled,
+.mk-pyro-staging .mk-group-header:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
+.mk-pyro-staging .mk-fixture-item > span:first-child,
+.mk-pyro-staging .mk-group-header > span:first-child,
+.mk-pyro-staging .mk-clip-edit-banner > span,
+.mk-pyro-staging .mk-drag-card > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mk-pyro-staging .mk-clip-edit-banner {
+  justify-content: space-between;
+}
+
+.mk-pyro-staging .mk-drag-dock {
+  flex-direction: row;
+  align-items: center;
+  border-color: var(--mk-hairline);
+}
+
+.mk-pyro-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--mk-secondary);
+  margin: 8px 10px;
+}
+
+.mk-track-meta.mk-pyro-track {
+  border-right: 2px solid var(--mk-pyro-cue);
+}
+
+.mk-pyro-tag {
+  flex-shrink: 0;
+  margin-right: 6px;
+  font-size: 10.5px;
+  letter-spacing: .04em;
+}

@@ -1,14 +1,20 @@
 import * as THREE from 'three'
-import type {
-  ExportedFixture,
-  Fixture,
-  LightingState,
-  SceneDocument,
-  ShowFrameEvent,
-  Snapshot,
-  UdpFramePayload,
+import { stageColors } from '../theme/tokens'
+import {
+  UNBOUND_PYRO_STAGE,
+  type ExportedFixture,
+  type Fixture,
+  type LightingState,
+  type PyroAction,
+  type PyroPatch,
+  type PyroPlacement,
+  type SceneDocument,
+  type ShowFrameEvent,
+  type Snapshot,
+  type UdpFramePayload,
 } from '../types/monokit'
 import { evaluateEffect } from './effectEvaluator'
+import { PyroMarkers } from './pyroMarkers'
 import {
   DEFAULT_OPTICS,
   type OpticsSpec,
@@ -353,6 +359,10 @@ export class StageRenderer {
   private scene: THREE.Scene
   private camera: THREE.PerspectiveCamera
   private fixturesGroup = new THREE.Group()
+  private pyro = new PyroMarkers()
+  private pyroStageId = ''
+  private pyroLayout?: PyroPlacement[]
+  private studioOrigin = new THREE.Vector3()
   private beamsGroup = new THREE.Group()
   private laserBatchMesh: THREE.Mesh
   private laserPosScratch: number[] = []
@@ -373,6 +383,10 @@ export class StageRenderer {
   private udpStates = new Map<string, LightingState>()
   private showOverrides = new Map<string, LightingState>()
   private optimisticOverrides = new Map<string, LightingState>()
+  private fixtureTransitions = new Map<
+    string,
+    { from: LightingState; target: LightingState; startPerf: number; durationMs: number }
+  >()
   private flowOrder = new Map<string, { slot: number; count: number }>()
   private serverOffsetMs = 0
 
@@ -433,6 +447,7 @@ export class StageRenderer {
   private currentFps = 60
 
   private onSelectCb?: (id: string, additive: boolean) => void
+  private onSelectPyro?: (id: string, additive: boolean) => void
   private onSelectManyCb?: (ids: string[], additive: boolean) => void
   private onSelectionOverlayCb?: (overlay: SelectionOverlay | null) => void
   private onTelemetryCb?: (stats: TelemetryStats) => void
@@ -443,6 +458,7 @@ export class StageRenderer {
     container: HTMLElement,
     opts?: {
       onSelectFixture?: (id: string, additive: boolean) => void
+      onSelectPyro?: (id: string, additive: boolean) => void
       onSelectFixtures?: (ids: string[], additive: boolean) => void
       onSelectionOverlay?: (overlay: SelectionOverlay | null) => void
       onTelemetry?: (stats: TelemetryStats) => void
@@ -450,12 +466,13 @@ export class StageRenderer {
   ) {
     this.container = container
     this.onSelectCb = opts?.onSelectFixture
+    this.onSelectPyro = opts?.onSelectPyro
     this.onSelectManyCb = opts?.onSelectFixtures
     this.onSelectionOverlayCb = opts?.onSelectionOverlay
     this.onTelemetryCb = opts?.onTelemetry
 
     this.scene = new THREE.Scene()
-    this.scene.background = new THREE.Color(0x000000)
+    this.scene.background = new THREE.Color(stageColors.background)
 
     const w = Math.max(container.clientWidth, 320)
     const h = Math.max(container.clientHeight, 240)
@@ -489,7 +506,7 @@ export class StageRenderer {
     this.laserBatchMesh.renderOrder = 6
     this.beamsGroup.add(this.laserBatchMesh)
 
-    this.scene.add(this.fixturesGroup, this.beamsGroup)
+    this.scene.add(this.fixturesGroup, this.beamsGroup, this.pyro.group)
 
     loadOpticsMap().then((m) => {
       this.opticsMap = m
@@ -864,18 +881,47 @@ export class StageRenderer {
     }
   }
 
-  updateSnapshot(snap: Snapshot | null) {
+  setSelectedPyroIds(ids: string[]) {
+    this.pyro.select(ids)
+  }
+
+  triggerLivePyro(ids: string[], mode: PyroAction, active: boolean, patch?: PyroPatch) {
+    this.pyro.triggerLocal(ids, mode, active, patch)
+  }
+
+  private syncPyroMarkers() {
+    const doc = this.currentDoc
+    const devices = (this.snapshot?.pyroDevices ?? this.pyroLayout ?? []).filter((d) => {
+      if (doc?.dimension && d.dimension && d.dimension !== doc.dimension) return false
+      if (this.pyroStageId === UNBOUND_PYRO_STAGE) return !d.stageId
+      return !this.pyroStageId || d.stageId === this.pyroStageId || !d.stageId
+    })
+    if (!doc && !this.snapshot?.fixtures?.length && devices.length) {
+      const bounds = new THREE.Box3()
+      for (const d of devices) bounds.expandByPoint(new THREE.Vector3(d.x, d.y, d.z))
+      bounds.getCenter(this.studioOrigin).round()
+      this.studioOrigin.y = bounds.min.y
+      this.sceneBoundsCenter.set(0, (bounds.max.y - bounds.min.y) / 2 + 1, 0)
+      this.sceneRadius = Math.max(8, bounds.getSize(new THREE.Vector3()).length() * 0.75)
+    }
+    this.pyro.update(devices, doc?.origin ?? this.studioOrigin)
+  }
+
+  updateSnapshot(snap: Snapshot | null, pyroStageId = '', pyroLayout?: PyroPlacement[]) {
     const prevCount = this.snapshot?.fixtures?.length ?? 0
+    this.pyroStageId = pyroStageId
+    this.pyroLayout = pyroLayout
     this.snapshot = snap
     this.snapshotById.clear()
-    if (snap) {
+    if (snap?.fixtures) {
       for (const f of snap.fixtures) {
         this.snapshotById.set(f.id, f)
       }
     }
-    if (!this.currentDoc && snap && snap.fixtures.length !== prevCount) {
+    if (!this.currentDoc && (snap?.fixtures?.length ?? 0) !== prevCount) {
       void this.rebuildFixtures()
     } else {
+      this.syncPyroMarkers()
       this.rebindLiveIds()
       this.recomputeFlowOrder()
     }
@@ -909,8 +955,27 @@ export class StageRenderer {
   }
 
   applyShowFrameEvent(ev: ShowFrameEvent) {
+    const emptyMirror =
+      ev.reset &&
+      (!ev.changes || Object.keys(ev.changes).length === 0) &&
+      (!ev.pyroActive || Object.keys(ev.pyroActive).length === 0) &&
+      (!ev.pyroCues || Object.keys(ev.pyroCues).length === 0)
+    if (emptyMirror) {
+      this.pyro.show()
+      if (this.showModeActive) {
+        this.showOverrides.clear()
+        this.showModeActive = false
+        this.showClockPlaying = false
+        this.recomputeFlowOrder()
+      }
+      return
+    }
+    this.pyro.show(ev.pyroActive, ev.pyroCues, ev.reset)
     this.showModeActive = true
     this.setShowClock(ev.timeMs, ev.playing)
+    if (ev.reset && !ev.playing) {
+      this.fixtureTransitions.clear()
+    }
     let flowSigChanged = false
     if (ev.reset) {
       const next = ev.changes ?? {}
@@ -944,9 +1009,11 @@ export class StageRenderer {
   }
 
   setShowOverrides(overrides: Record<string, LightingState> | null) {
+    this.pyro.show()
     if (!overrides) {
       if (this.showModeActive) {
         this.showOverrides.clear()
+        this.fixtureTransitions.clear()
         this.showModeActive = false
         this.showClockPlaying = false
         this.recomputeFlowOrder()
@@ -1023,6 +1090,7 @@ export class StageRenderer {
     this.clearFixtures()
 
     if (this.currentDoc) {
+      this.syncPyroMarkers()
       const tasks: Promise<void>[] = []
       for (const f of this.currentDoc.fixtures) {
         tasks.push(this.spawnExportedFixture(f, gen))
@@ -1033,7 +1101,7 @@ export class StageRenderer {
       return
     }
 
-    if (this.snapshot && this.snapshot.fixtures.length > 0) {
+    if (this.snapshot?.fixtures?.length) {
       const list = this.snapshot.fixtures
       let cx = 0, cy = 0, cz = 0
       for (const f of list) {
@@ -1046,8 +1114,12 @@ export class StageRenderer {
       cz = Math.round(cz / list.length)
       this.sceneBoundsCenter.set(0, 2, 0)
       this.sceneRadius = 18
+      this.studioOrigin.set(cx, cy, cz)
+      this.syncPyroMarkers()
       await Promise.all(list.map((f) => this.spawnStudioFixture(f, cx, cy, cz, gen)))
       this.recomputeFlowOrder()
+    } else {
+      this.syncPyroMarkers()
     }
   }
 
@@ -1117,7 +1189,7 @@ export class StageRenderer {
       f.stageId ?? '',
       f.group ?? '',
       f.dimension ?? '',
-      f.state,
+      f.state ?? DEFAULT_FALLBACK_STATE,
       f.followSuppressed,
     )
     this.instances.set(inst.key, inst)
@@ -1161,13 +1233,14 @@ export class StageRenderer {
     stageId: string,
     group: string,
     dimension: string,
-    fallbackState: LightingState,
+    fallbackState: LightingState | null | undefined,
     followSuppressed = false,
   ): FixtureInstance {
+    const safeFallback = fallbackState ?? DEFAULT_FALLBACK_STATE
     const beamGroup = new THREE.Group()
     this.beamsGroup.add(beamGroup)
 
-    const selMat = new THREE.LineBasicMaterial({ color: 0xe59a3c })
+    const selMat = new THREE.LineBasicMaterial({ color: stageColors.selection })
     const selectionBox = new THREE.LineSegments(UNIT_BOX_EDGES, selMat)
     selectionBox.position.set(bx + 0.5, by + 0.5, bz + 0.5)
     selectionBox.visible = this.selectedIds.has(liveId)
@@ -1266,10 +1339,10 @@ export class StageRenderer {
       stageId,
       group,
       dimension,
-      followTarget: fallbackState.followTarget ?? '',
+      followTarget: safeFallback.followTarget ?? '',
       followSuppressed,
       followSmooth: { initialized: false, pan: 0, tilt: 0, length: 24 },
-      fallbackState,
+      fallbackState: safeFallback,
       rig: null,
       beamGroup,
       selectionBox,
@@ -1288,7 +1361,7 @@ export class StageRenderer {
   private rebindLiveIds() {
     if (!this.snapshot) return
     const byWorldPos = new Map<string, Fixture>()
-    for (const f of this.snapshot.fixtures) {
+    for (const f of this.snapshot.fixtures ?? []) {
       byWorldPos.set(`${f.x},${f.y},${f.z}`, f)
     }
     for (const inst of this.instances.values()) {
@@ -1299,7 +1372,7 @@ export class StageRenderer {
         inst.stageId = matched.stageId ?? inst.stageId
         inst.group = matched.group ?? ''
         inst.dimension = matched.dimension ?? inst.dimension
-        inst.followTarget = matched.state.followTarget ?? inst.followTarget
+        inst.followTarget = matched.state?.followTarget ?? inst.followTarget
         inst.followSuppressed = matched.followSuppressed
         if (inst.rig) {
           for (const m of inst.rig.selectBoxes) {
@@ -1406,8 +1479,33 @@ export class StageRenderer {
     }
   }
 
+  private sampleSmoothedState(id: string, raw: LightingState, nowPerf: number): LightingState {
+    let tr = this.fixtureTransitions.get(id)
+    if (!tr) {
+      tr = { from: raw, target: raw, startPerf: nowPerf, durationMs: 0 }
+      this.fixtureTransitions.set(id, tr)
+      return raw
+    }
+    if (tr.target !== raw && lightingVisualChanged(tr.target, raw)) {
+      const current = interpolateLighting(tr, nowPerf)
+      const snap =
+        tr.target.effect.holdStrobe !== raw.effect.holdStrobe ||
+        raw.effect.instantSwitch ||
+        (this.showModeActive && !this.showClockPlaying)
+      const durationMs = snap
+        ? 0
+        : raw.effect.streamSmooth || (this.showModeActive && this.showClockPlaying)
+          ? 65
+          : 120
+      tr = { from: snap ? raw : current, target: raw, startPerf: nowPerf, durationMs }
+      this.fixtureTransitions.set(id, tr)
+    }
+    return interpolateLighting(tr, nowPerf)
+  }
+
   private updateFixturesAndBeams(nowServerMs: number, _dtSec: number): number {
     let activeBeams = 0
+    const nowPerf = performance.now()
     const tmpOrigin = this.tmpOrigin
     const tmpDir = this.tmpDir
     const tmpQuat = this.tmpQuat
@@ -1424,7 +1522,8 @@ export class StageRenderer {
     this.laserColScratch.length = 0
 
     for (const inst of this.instances.values()) {
-      const st = this.resolveState(inst)
+      const rawSt = this.resolveState(inst)
+      const st = this.sampleSmoothedState(inst.liveId, rawSt, nowPerf)
       const out = evaluateEffect(st, nowServerMs)
       const optics = this.opticsMap[inst.kind] ?? DEFAULT_OPTICS.profile
 
@@ -1761,6 +1860,7 @@ export class StageRenderer {
         (this.showClockPlaying ? this.showClockMs + (now - this.showClockSyncPerf) : this.showClockMs)
       : performance.timeOrigin + now + this.serverOffsetMs
     const activeBeams = this.updateFixturesAndBeams(evalTimeMs, dt)
+    this.pyro.tick(dt)
     this.renderer.render(this.scene, this.camera)
 
     this.fpsFrames++
@@ -1985,8 +2085,16 @@ export class StageRenderer {
     for (const inst of this.instances.values()) {
       if (inst.rig) targets.push(...inst.rig.selectBoxes)
     }
+    const markers = this.pyro.pickTargets
+    targets.push(...markers)
     const hits = this.raycaster.intersectObjects(targets, false)
     if (hits.length > 0) {
+      const hit = hits[0]
+      const pyroId = hit.object.userData.pyroId as string | undefined
+      if (pyroId) {
+        this.onSelectPyro?.(pyroId, additive)
+        return
+      }
       const id = hits[0].object.userData.fixtureId as string | undefined
       if (id) {
         this.onSelectCb?.(id, additive)
@@ -2079,6 +2187,7 @@ export class StageRenderer {
     this.disposed = true
     cancelAnimationFrame(this.rafId)
     this.cleanupListeners()
+    this.pyro.dispose()
     this.clearFixtures()
     this.laserBatchMesh.geometry.dispose()
     ;(this.laserBatchMesh.material as THREE.Material).dispose()
@@ -2086,5 +2195,94 @@ export class StageRenderer {
     if (this.renderer.domElement.parentElement === this.container) {
       this.container.removeChild(this.renderer.domElement)
     }
+  }
+}
+
+function wrap180Deg(deg: number): number {
+  if (!Number.isFinite(deg)) return 0
+  const wrapped = (((deg + 180) % 360) + 360) % 360 - 180
+  return wrapped === -180 && deg > 0 ? 180 : wrapped
+}
+
+function lerpAngle180(from: number, to: number, t: number): number {
+  return wrap180Deg(from + wrap180Deg(to - from) * t)
+}
+
+function lightingVisualChanged(a: LightingState, b: LightingState): boolean {
+  if (a.revision !== b.revision && (a.revision > 0 || b.revision > 0)) return true
+  if (
+    a.enabled !== b.enabled ||
+    a.color !== b.color ||
+    Math.abs(a.intensity - b.intensity) > 1e-4 ||
+    Math.abs(a.pan - b.pan) > 1e-3 ||
+    Math.abs(a.tilt - b.tilt) > 1e-3 ||
+    Math.abs(a.angle - b.angle) > 1e-3 ||
+    Math.abs(a.length - b.length) > 1e-3 ||
+    a.beamCount !== b.beamCount ||
+    Math.abs(a.fanAngle - b.fanAngle) > 1e-3 ||
+    Math.abs(a.fanRoll - b.fanRoll) > 1e-3 ||
+    Math.abs(a.thickness - b.thickness) > 1e-4 ||
+    a.laserSheet !== b.laserSheet ||
+    a.effect.holdStrobe !== b.effect.holdStrobe ||
+    a.effect.strobe !== b.effect.strobe ||
+    a.effect.instantSwitch !== b.effect.instantSwitch ||
+    a.effect.streamSmooth !== b.effect.streamSmooth ||
+    a.effect.movement !== b.effect.movement ||
+    a.effect.colorMode !== b.effect.colorMode ||
+    a.effect.breathe !== b.effect.breathe ||
+    a.effect.flow !== b.effect.flow
+  ) {
+    return true
+  }
+  return false
+}
+
+function interpolateLighting(
+  tr: { from: LightingState; target: LightingState; startPerf: number; durationMs: number },
+  nowPerf: number,
+): LightingState {
+  const { from, target: to, startPerf, durationMs } = tr
+  if (durationMs <= 0 || from === to) return to
+  const t = Math.max(0, Math.min(1, (nowPerf - startPerf) / durationMs))
+  if (t >= 1) return to
+  const fromI = from.enabled
+    ? from.intensity
+    : from.effect.holdStrobe
+      ? from.intensity > 0.001
+        ? from.intensity
+        : 1
+      : 0
+  const toI = to.enabled
+    ? to.intensity
+    : to.effect.holdStrobe
+      ? to.intensity > 0.001
+        ? to.intensity
+        : 1
+      : 0
+  let color: number
+  if (fromI <= 0.001 && toI > 0.001) {
+    color = to.color
+  } else if (toI <= 0.001 && fromI > 0.001) {
+    color = from.color
+  } else {
+    const r = Math.max(0, Math.min(255, Math.round(((from.color >> 16) & 255) + (((to.color >> 16) & 255) - ((from.color >> 16) & 255)) * t)))
+    const g = Math.max(0, Math.min(255, Math.round(((from.color >> 8) & 255) + (((to.color >> 8) & 255) - ((from.color >> 8) & 255)) * t)))
+    const b = Math.max(0, Math.min(255, Math.round((from.color & 255) + ((to.color & 255) - (from.color & 255)) * t)))
+    color = (r << 16) | (g << 8) | b
+  }
+  const intensity = fromI + (toI - fromI) * t
+  const enabled = (from.enabled || to.enabled) && (intensity > 0.0005 || to.effect.holdStrobe)
+  return {
+    ...to,
+    enabled,
+    color,
+    intensity,
+    pan: lerpAngle180(from.pan, to.pan, t),
+    tilt: from.tilt + (to.tilt - from.tilt) * t,
+    angle: from.angle + (to.angle - from.angle) * t,
+    length: from.length + (to.length - from.length) * t,
+    fanAngle: from.fanAngle + (to.fanAngle - from.fanAngle) * t,
+    fanRoll: from.fanRoll + (to.fanRoll - from.fanRoll) * t,
+    thickness: from.thickness + (to.thickness - from.thickness) * t,
   }
 }

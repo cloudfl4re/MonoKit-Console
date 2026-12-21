@@ -7,11 +7,14 @@ import type {
   ConnectionSettings,
   ConnectionStatus,
   ExportedSceneSummary,
+  McpSettings,
+  McpStatus,
   PlaybackState,
   PreviewSyncPayload,
   SceneDocument,
   ShowFrameEvent,
   ShowProject,
+  ShowProjectSyncEvent,
   Snapshot,
   UdpFramePayload,
 } from '../types/monokit'
@@ -75,6 +78,7 @@ export const SceneAPI = {
 }
 
 export const ShowAPI = {
+  upload: (proj: ShowProject) => bridge().call<void>('Show.Upload', proj),
   listProjects: () => bridge().call<ShowProject[]>('Show.ListProjects'),
   saveProject: (proj: ShowProject) => bridge().call<ShowProject>('Show.SaveProject', proj),
   loadProject: (id: string) => bridge().call<ShowProject>('Show.LoadProject', id),
@@ -102,6 +106,16 @@ export const WindowAPI = {
   getPreviewSync: () => bridge().call<PreviewSyncPayload>('Window.GetPreviewSync'),
 }
 
+export const McpAPI = {
+  getSettings: () => bridge().call<McpSettings>('Mcp.GetSettings'),
+  saveSettings: (s: McpSettings) => bridge().call<McpSettings>('Mcp.SaveSettings', s),
+  start: () => bridge().call<void>('Mcp.Start'),
+  stop: () => bridge().call<void>('Mcp.Stop'),
+  restart: () => bridge().call<void>('Mcp.Restart'),
+  getStatus: () => bridge().call<McpStatus>('Mcp.GetStatus'),
+  generateToken: () => bridge().call<string>('Mcp.GenerateToken'),
+}
+
 export const AppEvents = {
   onStatus: (cb: (s: ConnectionStatus) => void) => bridge().on('console:status', cb),
   onSnapshot: (cb: (snap: Snapshot) => void) => bridge().on('console:snapshot', cb),
@@ -113,6 +127,10 @@ export const AppEvents = {
   onShowFrame: (cb: (ev: ShowFrameEvent) => void) =>
     bridge().on('show:frame', cb),
   onShowError: (cb: (msg: string) => void) => bridge().on('show:error', cb),
+  onShowProjectUpdated: (cb: (ev: ShowProjectSyncEvent) => void) =>
+    bridge().on('show:projectUpdated', cb),
+  onShowProjectDeleted: (cb: (id: string) => void) => bridge().on('show:projectDeleted', cb),
+  onMcpStatus: (cb: (st: McpStatus) => void) => bridge().on('mcp:status', cb),
   onPreviewSync: (cb: (payload: PreviewSyncPayload) => void) => bridge().on('preview:sync', cb),
   onFileDrop: (cb: (payload: { paths: string[]; x: number; y: number }) => void) =>
     bridge().on('mygo:file-drop', cb),

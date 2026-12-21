@@ -1,4 +1,4 @@
-import { memo, type MouseEvent, type RefObject } from 'react'
+import { memo, type CSSProperties, type MouseEvent, type RefObject } from 'react'
 import { Link2, Plus, Trash2 } from 'lucide-react'
 import type { ClipKeyframe, TimelineClip, TimelineTrack } from '../types/monokit'
 
@@ -23,7 +23,7 @@ export interface TimelineTrackActions {
   onCommitTrackRename: (trackId: string, rawName: string) => void
   onCancelTrackRename: () => void
   onStartRenameTrack: (trackId: string, curName: string) => void
-  onSelectTrackTargets: (targetIds: string[]) => void
+  onSelectTrackTargets: (track: TimelineTrack) => void
   onBindSelectedToTrack: (trackId: string) => void
   onAddSceneClipToTrack: (trackId: string) => void
   onToggleTrackMute: (trackId: string) => void
@@ -36,6 +36,7 @@ interface TimelineTrackRowProps {
   track: TimelineTrack
   trackClips: readonly IndexedTrackClip[]
   selectedIds: readonly string[]
+  hasSelectedTargets: boolean
   isActiveTrack: boolean
   isRenaming: boolean
   renameDraft: string
@@ -50,6 +51,7 @@ export const TimelineTrackRow = memo(function TimelineTrackRow({
   track,
   trackClips,
   selectedIds,
+  hasSelectedTargets,
   isActiveTrack,
   isRenaming,
   renameDraft,
@@ -112,7 +114,7 @@ export const TimelineTrackRow = memo(function TimelineTrackRow({
   return (
     <div className="mk-track-row" style={{ minWidth: timelineWidth + 216 }}>
       <div
-        className={`mk-track-meta ${isActiveTrack ? 'active-track' : ''}`}
+        className={`mk-track-meta ${track.kind === 'pyro' ? 'mk-pyro-track' : ''} ${isActiveTrack ? 'active-track' : ''}`}
         onClick={() => actionsRef.current?.onTrackClick(track.id)}
         onContextMenu={(e) => actionsRef.current?.onTrackContextMenu(e, track.id)}
       >
@@ -139,7 +141,7 @@ export const TimelineTrackRow = memo(function TimelineTrackRow({
             />
           ) : (
             <span
-              title="双击重命名轨道"
+              title="双击重命名"
               onDoubleClick={(e) => {
                 e.stopPropagation()
                 actionsRef.current?.onStartRenameTrack(track.id, track.name)
@@ -156,28 +158,29 @@ export const TimelineTrackRow = memo(function TimelineTrackRow({
               {track.name}
             </span>
           )}
-          {track.kind === 'fixture' && (
+          {track.kind !== 'scene' && (
             <button
               type="button"
-              className="mk-btn sm"
+              className="mk-btn sm tabular"
               style={{ height: 18, padding: '0 5px', fontSize: 10 }}
               onClick={(e) => {
                 e.stopPropagation()
                 if (track.targetIds && track.targetIds.length > 0) {
-                  actionsRef.current?.onSelectTrackTargets(track.targetIds)
+                  actionsRef.current?.onSelectTrackTargets(track)
                 }
               }}
             >
-              {boundCount} 盏
+              {boundCount} {track.kind === 'pyro' ? '台' : '盏'}
             </button>
           )}
         </div>
 
         <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-          {track.kind === 'fixture' ? (
+          {track.kind !== 'scene' ? (
             <button
               type="button"
               className="mk-btn sm"
+              disabled={!hasSelectedTargets}
               onClick={(e) => {
                 e.stopPropagation()
                 actionsRef.current?.onBindSelectedToTrack(track.id)
@@ -201,13 +204,14 @@ export const TimelineTrackRow = memo(function TimelineTrackRow({
           )}
           <button
             type="button"
-            className={`mk-btn sm ${track.muted ? 'danger' : ''}`}
+            className={`mk-btn sm ${track.muted ? 'active' : ''}`}
+            aria-pressed={track.muted}
             onClick={(e) => {
               e.stopPropagation()
               actionsRef.current?.onToggleTrackMute(track.id)
             }}
           >
-            {track.muted ? '已静音' : '静音'}
+            静音
           </button>
           <button
             type="button"
@@ -239,19 +243,28 @@ export const TimelineTrackRow = memo(function TimelineTrackRow({
           const isCompact = width < 28
           const isMicro = width < 12
           const isLocked = c.kind === 'patch' && c.locked !== false
+          const pyroTag = c.kind === 'pyro'
+            ? `${c.pyroAction === 'hold' && c.durationMs > 0 ? 'HOLD' : 'FIRE'} · ${c.targetIds?.length || boundCount} 台`
+            : ''
           return (
             <div
               key={c.id}
               data-clip-id={c.id}
+              title={pyroTag ? `${pyroTag} · ${c.label}` : undefined}
               className={`mk-clip ${c.kind === 'scene' ? 'scene' : ''} ${
                 isLocked ? 'locked' : ''
               } ${isSelected ? 'selected' : ''} ${sortedKfs.length > 0 ? 'has-kf' : ''} ${
                 isCompact ? 'compact' : ''
               } ${isMicro ? 'micro' : ''}`}
-              style={c.colorTag ? { left, width, borderColor: c.colorTag } : { left, width }}
+              style={{
+                left,
+                width,
+                '--mk-clip-color': pyroTag ? 'var(--mk-pyro-cue)' : c.kind === 'scene' ? 'var(--mk-ok)' : c.colorTag,
+              } as CSSProperties}
             >
               <div className="mk-clip-handle-left" data-clip-handle="left" />
               <div className="mk-clip-body">
+                {pyroTag && <span className="mk-pyro-tag tabular">{pyroTag}</span>}
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{c.label}</span>
               </div>
               {sortedKfs.map((kfItem) => (

@@ -41,7 +41,8 @@ func (s *ConsoleService) GetSnapshot(_ context.Context) *protocol.Snapshot {
 
 func (s *ConsoleService) SendOp(_ context.Context, op string, data any) (protocol.CommandResult, error) {
 	switch op {
-	case "fixture.patch", "fixture.holdStrobe", "controller.groupDelay", "controller.carousel":
+	case "fixture.patch", "fixture.holdStrobe", "controller.groupDelay", "controller.carousel",
+		"pyro.patch", "pyro.fire", "pyro.hold", "pyro.perform", "pyro.timing":
 		return s.ws.SendOpBestEffort(op, data, 750*time.Millisecond)
 	default:
 		return s.ws.SendOpTimeout(op, data, 8*time.Second)

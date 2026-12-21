@@ -5,6 +5,7 @@ import {
   AppEvents,
   ConsoleAPI,
   hasBridge,
+  McpAPI,
   SceneAPI,
   ShowAPI,
   WindowAPI,
@@ -15,6 +16,8 @@ import type {
   ConnectionSettings,
   ConnectionStatus,
   ExportedSceneSummary,
+  McpSettings,
+  McpStatus,
   PlaybackState,
   SceneDocument,
   ShowProject,
@@ -22,6 +25,7 @@ import type {
 } from '../types/monokit'
 import { ConnectionView } from './ConnectionView'
 import { ConsoleWorkspace } from './ConsoleWorkspace'
+import { RingToggle } from './RingToggle'
 import { ShowWorkspace } from './ShowWorkspace'
 import { TopProgressBar, WorkspaceSkeleton, type ProgressBarState } from './TransitionLoader'
 import { ViewportPanel } from './ViewportPanel'
@@ -113,6 +117,7 @@ export function App() {
   const [activeSceneName, setActiveSceneName] = useState('')
   const [sceneDoc, setSceneDoc] = useState<SceneDocument | null>(null)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [previewPyroIds, setPreviewPyroIds] = useState<string[]>([])
   const [stageId, setStageId] = useState('')
   const [renderMode, setRenderMode] = useState<RenderMode>('vanilla')
   const [playback, setPlayback] = useState<PlaybackState | null>(null)
@@ -125,6 +130,23 @@ export function App() {
     project: ShowProject
     seq: number
   } | null>(null)
+  const [externalShowSignal, setExternalShowSignal] = useState<{
+    project: ShowProject
+    activate: boolean
+    seq: number
+  } | null>(null)
+  const [deletedShowSignal, setDeletedShowSignal] = useState<{
+    id: string
+    seq: number
+  } | null>(null)
+  const [mcpSettings, setMcpSettings] = useState<McpSettings>({
+    enabled: true,
+    host: '127.0.0.1',
+    port: 25581,
+    token: '',
+    autoStart: true,
+  })
+  const [mcpStatus, setMcpStatus] = useState<McpStatus | null>(null)
   const toastTimersRef = useRef<{ fade?: number; clear?: number; seq: number }>({ seq: 0 })
   const progressTimerRef = useRef<number | undefined>(undefined)
   const skelLeaveTimerRef = useRef<number | undefined>(undefined)
@@ -310,7 +332,11 @@ export function App() {
     }
     const targetPath = pickDroppedProjectPath(paths)
     if (!targetPath) {
-      pushToast('仅支持导入 .mkpack 或 .json 演出工程')
+      pushToast('仅支持 .mkpack 或 .json 文件')
+      return
+    }
+    if (!hasBridge()) {
+      pushToast('当前环境不支持导入')
       return
     }
     importingDropRef.current = true
@@ -322,7 +348,7 @@ export function App() {
         pushToast(`已导入演出：${imported.name}`)
       })
       .catch((err) => {
-        pushToast(err instanceof Error ? err.message : '导入演出工程失败')
+        pushToast(err instanceof Error ? err.message : '导入演出失败')
       })
       .finally(() => {
         importingDropRef.current = false
@@ -439,6 +465,8 @@ export function App() {
       })
       .catch(() => {})
     void ShowAPI.getPlayback().then(setPlayback).catch(() => {})
+    void McpAPI.getSettings().then(setMcpSettings).catch(() => {})
+    void McpAPI.getStatus().then(setMcpStatus).catch(() => {})
     void refreshScenes()
 
     if (isStandalonePreview) {
@@ -478,6 +506,22 @@ export function App() {
       AppEvents.onShowError((msg) => {
         if (msg) pushToast(`实机同步错误：${msg}`)
       }),
+      AppEvents.onShowProjectUpdated((ev) => {
+        if (!ev?.project) return
+        setExternalShowSignal((prev) => ({
+          project: ev.project,
+          activate: Boolean(ev.activate),
+          seq: (prev?.seq ?? 0) + 1,
+        }))
+      }),
+      AppEvents.onShowProjectDeleted((id) => {
+        if (!id) return
+        setDeletedShowSignal((prev) => ({
+          id,
+          seq: (prev?.seq ?? 0) + 1,
+        }))
+      }),
+      AppEvents.onMcpStatus(setMcpStatus),
       AppEvents.onPreviewSync((sync) => {
         if (isStandalonePreview) {
           if (sync.source === 'preview') return
@@ -678,6 +722,10 @@ export function App() {
           activeSceneName={activeSceneName}
           onSelectScene={loadSceneByName}
           snapshot={snapshot}
+          pyroStageId={stageId}
+          selectedPyroIds={previewPyroIds}
+          onSelectPyro={(id, additive) => setPreviewPyroIds((prev) =>
+            !additive ? [id] : prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id])}
           selectedIds={selectedIds}
           onSelectFixture={handleSelectFixtureFrom3D}
           onSelectFixtures={handleSelectFixturesFrom3D}
@@ -688,6 +736,23 @@ export function App() {
         />
       </div>
     )
+  }
+
+  const detachPreview = hasBridge() ? () => void WindowAPI.openPreviewWindow() : undefined
+  const syncCameraPreset = (cameraPreset: CameraPreset) => {
+    if (!hasBridge()) return
+    void WindowAPI.syncPreview({
+      source: 'main',
+      activeScene: activeSceneName,
+      selectedIds,
+      stageId,
+      renderMode,
+      cameraPreset,
+    })
+  }
+  const changeStage = (nextStage: string) => {
+    setStageId(nextStage)
+    if (hasBridge()) void ConsoleAPI.updateUdpScope(nextStage, sceneDoc?.dimension ?? '')
   }
 
   const wsBadgeClass =
@@ -740,6 +805,7 @@ export function App() {
             }}
             type="button"
             className={`mk-tab-btn ${tab === 'console' ? 'active' : ''}`}
+            aria-current={tab === 'console' ? 'page' : undefined}
             onClick={() => switchTab('console')}
           >
             <Sliders size={15} strokeWidth={1.5} />
@@ -751,6 +817,7 @@ export function App() {
             }}
             type="button"
             className={`mk-tab-btn ${tab === 'show' ? 'active' : ''}`}
+            aria-current={tab === 'show' ? 'page' : undefined}
             onClick={() => switchTab('show')}
           >
             <Film size={15} strokeWidth={1.5} />
@@ -762,6 +829,7 @@ export function App() {
             }}
             type="button"
             className={`mk-tab-btn ${tab === 'connection' ? 'active' : ''}`}
+            aria-current={tab === 'connection' ? 'page' : undefined}
             onClick={() => switchTab('connection')}
           >
             <PlugZap size={15} strokeWidth={1.5} />
@@ -770,18 +838,12 @@ export function App() {
         </nav>
 
         <div className="mk-topbar-right">
-          <button
-            type="button"
-            className={`mk-btn sm ${reduceMotion ? 'active' : ''}`}
-            onClick={() => setReduceMotion((v) => !v)}
-          >
-            {COPY.nav.reduceMotion}
-          </button>
+          <RingToggle checked={reduceMotion} onChange={setReduceMotion} label={COPY.nav.reduceMotion} />
           <button
             type="button"
             className={`mk-pill tabular ${wsBadgeClass}`}
-            style={{ cursor: 'pointer' }}
             title={status?.wsError || undefined}
+            aria-current={tab === 'connection' ? 'page' : undefined}
             onClick={() => switchTab('connection')}
           >
             <span className="mk-dot" />
@@ -816,24 +878,12 @@ export function App() {
               onSelectFixtureFrom3D={handleSelectFixtureFrom3D}
               onSelectFixturesFrom3D={handleSelectFixturesFrom3D}
               stageId={stageId}
-              onStageIdChange={(nextStage) => {
-                setStageId(nextStage)
-                void ConsoleAPI.updateUdpScope(nextStage, sceneDoc?.dimension ?? '')
-              }}
+              onStageIdChange={changeStage}
               renderMode={renderMode}
               onRenderModeChange={setRenderMode}
-              onDetachPreview={() => void WindowAPI.openPreviewWindow()}
+              onDetachPreview={detachPreview}
               cameraPresetSignal={cameraSignal}
-              onCameraPreset={(p) =>
-                void WindowAPI.syncPreview({
-                  source: 'main',
-                  activeScene: activeSceneName,
-                  selectedIds,
-                  stageId,
-                  renderMode,
-                  cameraPreset: p,
-                })
-              }
+              onCameraPreset={syncCameraPreset}
               onToast={pushToast}
             />
           </div>
@@ -867,18 +917,11 @@ export function App() {
               onRenderModeChange={setRenderMode}
               playback={playback}
               importedProjectSignal={importedProjectSignal}
-              onDetachPreview={() => void WindowAPI.openPreviewWindow()}
+              externalShowSignal={externalShowSignal}
+              deletedShowSignal={deletedShowSignal}
+              onDetachPreview={detachPreview}
               cameraPresetSignal={cameraSignal}
-              onCameraPreset={(p) =>
-                void WindowAPI.syncPreview({
-                  source: 'main',
-                  activeScene: activeSceneName,
-                  selectedIds,
-                  stageId,
-                  renderMode,
-                  cameraPreset: p,
-                })
-              }
+              onCameraPreset={syncCameraPreset}
               onToast={pushToast}
             />
           </div>
@@ -899,12 +942,12 @@ export function App() {
               status={status}
               snapshot={snapshot}
               stageId={stageId}
-              onStageIdChange={(nextStage) => {
-                setStageId(nextStage)
-                void ConsoleAPI.updateUdpScope(nextStage, sceneDoc?.dimension ?? '')
-              }}
+              onStageIdChange={changeStage}
               scenes={scenes}
               activeSceneName={activeSceneName}
+              mcpSettings={mcpSettings}
+              mcpStatus={mcpStatus}
+              onMcpSettingsChange={setMcpSettings}
               onLoadScene={(name) => {
                 void loadSceneByName(name)
                 switchTab('console')
@@ -922,9 +965,9 @@ export function App() {
 
       {fileDragOver && (
         <div className="mk-file-drop-overlay" aria-hidden="true">
-          <div className="mk-file-drop-card">
+          <div className="mk-file-drop-label">
             <Upload size={26} strokeWidth={1.6} />
-            <div className="mk-file-drop-title">松手导入演出工程</div>
+            <div className="mk-file-drop-title">导入演出</div>
             <div className="mk-file-drop-sub">.mkpack / .json</div>
           </div>
         </div>

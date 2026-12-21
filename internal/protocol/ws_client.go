@@ -21,8 +21,8 @@ import (
 const (
 	wsReadTimeout  = 50 * time.Second
 	wsPingInterval = 15 * time.Second
-	wsMaxReqPerSec = 64
-	wsRateWindow   = 1050 * time.Millisecond
+	wsTokenRate    = 54.0
+	wsTokenBurst   = 12.0
 )
 
 type rawSnapshotItem struct {
@@ -52,11 +52,13 @@ type WsClient struct {
 	sessionGen  atomic.Uint64
 	pending     map[string]chan CommandResult
 	stopConn    chan struct{}
-	writeMu     sync.Mutex
-	rateMu      sync.Mutex
-	rateStamps  [wsMaxReqPerSec]time.Time
-	rateHead    int
-	lastSubAt   int64
+	writeMu          sync.Mutex
+	rateMu           sync.Mutex
+	rateTokens       float64
+	rateLast         time.Time
+	batchUnsupported atomic.Bool
+	batchFallbackGen atomic.Uint64
+	lastSubAt        int64
 	eventOnce   sync.Once
 	eventStop   chan struct{}
 	statusCh    chan ConnectionStatus
@@ -138,8 +140,8 @@ func (c *WsClient) snapshotDecodeLoop() {
 		case <-c.eventStop:
 			return
 		case item := <-c.rawSnapCh:
-			var snap Snapshot
-			if json.Unmarshal(item.payload, &snap) != nil {
+			snap, err := DecodeSnapshot(item.payload)
+			if err != nil {
 				continue
 			}
 			c.mu.Lock()
@@ -558,9 +560,10 @@ func (c *WsClient) handleSession(conn *websocket.Conn, s ConnectionSettings, par
 			}
 			_ = json.Unmarshal(payload, &authRes)
 			c.rateMu.Lock()
-			c.rateStamps = [wsMaxReqPerSec]time.Time{}
-			c.rateHead = 0
+			c.rateTokens = wsTokenBurst
+			c.rateLast = time.Now()
 			c.rateMu.Unlock()
+			c.batchUnsupported.Store(false)
 			c.sessionGen.Add(1)
 			c.mu.Lock()
 			c.conn = conn
@@ -615,6 +618,10 @@ func (c *WsClient) handleSession(conn *websocket.Conn, s ConnectionSettings, par
 						Data:     extra,
 					}:
 					default:
+					}
+				} else if (strings.HasPrefix(res.RequestID, "msb-") || strings.HasPrefix(res.RequestID, "mss-")) && !res.OK {
+					if c.batchUnsupported.CompareAndSwap(false, true) {
+						c.batchFallbackGen.Add(1)
 					}
 				} else if strings.HasPrefix(res.RequestID, "ms-") && !res.OK && res.Message != "" {
 					c.enqueueStreamError(res.Message)
@@ -778,14 +785,26 @@ func (c *WsClient) waitRateSlot(conn *websocket.Conn, deadline time.Time) error 
 		}
 		now := time.Now()
 		c.rateMu.Lock()
-		oldest := c.rateStamps[c.rateHead]
-		if oldest.IsZero() || now.Sub(oldest) >= wsRateWindow {
-			c.rateStamps[c.rateHead] = now
-			c.rateHead = (c.rateHead + 1) % wsMaxReqPerSec
+		if c.rateLast.IsZero() {
+			c.rateTokens = wsTokenBurst
+			c.rateLast = now
+		} else {
+			elapsed := now.Sub(c.rateLast).Seconds()
+			if elapsed > 0 {
+				c.rateTokens += elapsed * wsTokenRate
+				if c.rateTokens > wsTokenBurst {
+					c.rateTokens = wsTokenBurst
+				}
+				c.rateLast = now
+			}
+		}
+		if c.rateTokens >= 1.0 {
+			c.rateTokens -= 1.0
 			c.rateMu.Unlock()
 			return nil
 		}
-		wait := wsRateWindow - now.Sub(oldest) + time.Millisecond
+		needed := (1.0 - c.rateTokens) / wsTokenRate
+		wait := time.Duration(needed*float64(time.Second)) + time.Millisecond
 		c.rateMu.Unlock()
 
 		if !deadline.IsZero() && now.Add(wait).After(deadline) {
@@ -873,6 +892,14 @@ func (c *WsClient) SendOpTimeout(op string, data any, timeout time.Duration) (Co
 	}
 }
 
+func (c *WsClient) SupportsPatchBatch() bool {
+	return !c.batchUnsupported.Load()
+}
+
+func (c *WsClient) BatchFallbackCount() uint64 {
+	return c.batchFallbackGen.Load()
+}
+
 func (c *WsClient) SendOpNoWait(op string, data any) error {
 	c.mu.Lock()
 	conn := c.conn
@@ -881,6 +908,21 @@ func (c *WsClient) SendOpNoWait(op string, data any) error {
 		return errors.New("not connected to server")
 	}
 	reqID := "ms-" + strconv.FormatInt(c.reqSeq.Add(1), 10)
+	return c.writeOpFrame(conn, reqID, op, data, time.Now().Add(2*time.Second))
+}
+
+func (c *WsClient) SendOpNoWaitBatch(op string, data any) error {
+	c.mu.Lock()
+	conn := c.conn
+	c.mu.Unlock()
+	if conn == nil {
+		return errors.New("not connected to server")
+	}
+	prefix := "msb-"
+	if op != "fixture.patchBatch" {
+		prefix = "mss-"
+	}
+	reqID := prefix + strconv.FormatInt(c.reqSeq.Add(1), 10)
 	return c.writeOpFrame(conn, reqID, op, data, time.Now().Add(2*time.Second))
 }
 

@@ -31,10 +31,10 @@ type CuePatch struct {
 	Flow          *bool    `json:"flow,omitempty"`
 	FlowDirection *string  `json:"flowDirection,omitempty"`
 	FlowSpeed     *float64 `json:"flowSpeed,omitempty"`
-	FlowWidth        *float64 `json:"flowWidth,omitempty"`
-	FlowGap          *float64 `json:"flowGap,omitempty"`
-	FollowTarget     *string  `json:"followTarget,omitempty"`
-	StaggerTicks     *int     `json:"staggerTicks,omitempty"`
+	FlowWidth     *float64 `json:"flowWidth,omitempty"`
+	FlowGap       *float64 `json:"flowGap,omitempty"`
+	FollowTarget  *string  `json:"followTarget,omitempty"`
+	StaggerTicks  *int     `json:"staggerTicks,omitempty"`
 }
 
 type ClipKeyframe struct {
@@ -45,27 +45,30 @@ type ClipKeyframe struct {
 }
 
 type TimelineClip struct {
-	ID         string         `json:"id"`
-	TrackID    string         `json:"trackId"`
-	Kind       string         `json:"kind"` // "scene" | "patch"
-	Label      string         `json:"label"`
-	StartMs    int64          `json:"startMs"`
-	DurationMs int64          `json:"durationMs"`
-	Easing     string         `json:"easing"` // "linear" | "easeIn" | "easeOut" | "easeInOut" | "step"
-	Locked     bool           `json:"locked,omitempty"`
-	SceneID    string         `json:"sceneId,omitempty"`
-	TargetIDs  []string       `json:"targetIds,omitempty"`
-	StartPatch *CuePatch      `json:"startPatch,omitempty"`
-	EndPatch   *CuePatch      `json:"endPatch,omitempty"`
-	Keyframes    []ClipKeyframe `json:"keyframes,omitempty"`
-	StaggerTicks int            `json:"staggerTicks,omitempty"`
-	ColorTag     string         `json:"colorTag,omitempty"`
+	ID           string              `json:"id"`
+	TrackID      string              `json:"trackId"`
+	Kind         string              `json:"kind"` // "scene" | "patch" | "pyro"
+	Label        string              `json:"label"`
+	StartMs      int64               `json:"startMs"`
+	DurationMs   int64               `json:"durationMs"`
+	Easing       string              `json:"easing"` // "linear" | "easeIn" | "easeOut" | "easeInOut" | "step"
+	Locked       bool                `json:"locked,omitempty"`
+	Muted        bool                `json:"muted,omitempty"`
+	SceneID      string              `json:"sceneId,omitempty"`
+	TargetIDs    []string            `json:"targetIds,omitempty"`
+	StartPatch   *CuePatch           `json:"startPatch,omitempty"`
+	EndPatch     *CuePatch           `json:"endPatch,omitempty"`
+	Keyframes    []ClipKeyframe      `json:"keyframes,omitempty"`
+	StaggerTicks int                 `json:"staggerTicks,omitempty"`
+	ColorTag     string              `json:"colorTag,omitempty"`
+	PyroAction   string              `json:"pyroAction,omitempty"`
+	PyroPatch    *protocol.PyroPatch `json:"pyroPatch,omitempty"`
 }
 
 type TimelineTrack struct {
 	ID        string   `json:"id"`
 	Name      string   `json:"name"`
-	Kind      string   `json:"kind"` // "scene" | "fixture"
+	Kind      string   `json:"kind"` // "scene" | "fixture" | "pyro"
 	Muted     bool     `json:"muted"`
 	TargetIDs []string `json:"targetIds,omitempty"`
 }
@@ -92,6 +95,22 @@ type AudioTrackMeta struct {
 	DetectedBPM float64  `json:"detectedBpm,omitempty"`
 }
 
+type PyroPlacement struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Kind      string   `json:"kind"`
+	Groups    []string `json:"groups"`
+	StageID   string   `json:"stageId"`
+	Dimension string   `json:"dimension"`
+	X         int      `json:"x"`
+	Y         int      `json:"y"`
+	Z         int      `json:"z"`
+	Mount     string   `json:"mount,omitempty"`
+	Facing    string   `json:"facing,omitempty"`
+	Yaw       *float64 `json:"yaw,omitempty"`
+	Tilt      *float64 `json:"tilt,omitempty"`
+}
+
 type ShowProject struct {
 	Format       string                            `json:"format"`
 	Version      int                               `json:"version"`
@@ -106,6 +125,8 @@ type ShowProject struct {
 	Audio        *AudioTrackMeta                   `json:"audio,omitempty"`
 	Markers      []TimelineMarker                  `json:"markers,omitempty"`
 	FixtureKinds map[string]string                 `json:"fixtureKinds,omitempty"`
+	PyroKinds    map[string]string                 `json:"pyroKinds,omitempty"`
+	PyroLayout   []PyroPlacement                   `json:"pyroLayout,omitempty"`
 	BaseStates   map[string]protocol.LightingState `json:"baseStates"`
 	Tracks       []TimelineTrack                   `json:"tracks"`
 	Clips        []TimelineClip                    `json:"clips"`
@@ -117,11 +138,20 @@ type GroupDelayAction struct {
 	Ticks   int    `json:"ticks"`
 }
 
+type PyroCueState struct {
+	Active    bool           `json:"active"`
+	Mode      string         `json:"mode"`
+	TriggerID int64          `json:"triggerId,omitempty"`
+	Patch     map[string]any `json:"patch,omitempty"`
+}
+
 type ShowFrameEvent struct {
-	Reset   bool                              `json:"reset"`
-	Playing bool                              `json:"playing"`
-	TimeMs  int64                             `json:"timeMs"`
-	Changes map[string]protocol.LightingState `json:"changes,omitempty"`
+	Reset      bool                              `json:"reset"`
+	Playing    bool                              `json:"playing"`
+	TimeMs     int64                             `json:"timeMs"`
+	Changes    map[string]protocol.LightingState `json:"changes,omitempty"`
+	PyroActive map[string]bool                   `json:"pyroActive,omitempty"`
+	PyroCues   map[string]PyroCueState           `json:"pyroCues,omitempty"`
 }
 
 type CompileSummary struct {
@@ -139,20 +169,21 @@ type CompiledFrame struct {
 }
 
 type CompiledShow struct {
-	Format      string                            `json:"format"`
-	Version     int                               `json:"version"`
-	ProjectID   string                            `json:"projectId"`
-	Name        string                            `json:"name"`
-	StageID     string                            `json:"stageId"`
-	SceneName   string                            `json:"sceneName"`
-	CompiledAt  int64                             `json:"compiledAt"`
-	DurationMs  int64                             `json:"durationMs"`
-	StepMs      int                               `json:"stepMs"`
-	BPM         float64                           `json:"bpm"`
-	Audio       *AudioTrackMeta                   `json:"audio,omitempty"`
-	Initial     map[string]protocol.LightingState `json:"initial"`
+	Format      string                                      `json:"format"`
+	Version     int                                         `json:"version"`
+	ProjectID   string                                      `json:"projectId"`
+	Name        string                                      `json:"name"`
+	StageID     string                                      `json:"stageId"`
+	SceneName   string                                      `json:"sceneName"`
+	CompiledAt  int64                                       `json:"compiledAt"`
+	DurationMs  int64                                       `json:"durationMs"`
+	StepMs      int                                         `json:"stepMs"`
+	BPM         float64                                     `json:"bpm"`
+	Audio       *AudioTrackMeta                             `json:"audio,omitempty"`
+	Initial     map[string]protocol.LightingState           `json:"initial"`
 	Checkpoints map[int64]map[string]protocol.LightingState `json:"checkpoints"`
-	Frames      []CompiledFrame                   `json:"frames"`
+	Frames      []CompiledFrame                             `json:"frames"`
+	PyroEvents  []PreparedPyroEvent                         `json:"pyroEvents,omitempty"`
 }
 
 type PlaybackState struct {

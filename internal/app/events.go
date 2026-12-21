@@ -2,6 +2,7 @@ package app
 
 import (
 	"github.com/egoist/mygo"
+	"monokit-console/internal/mcp"
 	"monokit-console/internal/protocol"
 	"monokit-console/internal/scenes"
 	"monokit-console/internal/show"
@@ -23,8 +24,11 @@ var (
 	EvUdpFrame         = mygo.NewEvent[protocol.UdpFramePayload]("console:udpFrame")
 	EvScenesUpdated    = mygo.NewEvent[[]scenes.SceneSummary]("scenes:updated")
 	EvSceneNotice      = mygo.NewEvent[string]("scenes:notice")
-	EvShowPlayback     = mygo.NewEvent[show.PlaybackState]("show:playback")
-	EvShowFrame        = mygo.NewEvent[show.ShowFrameEvent]("show:frame")
-	EvShowError        = mygo.NewEvent[string]("show:error")
-	EvPreviewSync      = mygo.NewEvent[PreviewSyncPayload]("preview:sync")
+	EvShowPlayback       = mygo.NewEvent[show.PlaybackState]("show:playback")
+	EvShowFrame          = mygo.NewEvent[show.ShowFrameEvent]("show:frame")
+	EvShowError          = mygo.NewEvent[string]("show:error")
+	EvShowProjectUpdated = mygo.NewEvent[mcp.ShowProjectSyncEvent]("show:projectUpdated")
+	EvShowProjectDeleted = mygo.NewEvent[string]("show:projectDeleted")
+	EvPreviewSync        = mygo.NewEvent[PreviewSyncPayload]("preview:sync")
+	EvMcpStatus          = mygo.NewEvent[mcp.Status]("mcp:status")
 )

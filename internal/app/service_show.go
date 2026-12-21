@@ -6,15 +6,19 @@ import (
 	"compress/flate"
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -23,14 +27,17 @@ import (
 )
 
 type ShowService struct {
+	ws     *protocol.WsClient
+	upload sync.Mutex
 	store  *show.Store
 	runner *show.Runner
 	mu     sync.RWMutex
 	media  map[string]string
 }
 
-func NewShowService(store *show.Store, runner *show.Runner) *ShowService {
+func NewShowService(store *show.Store, runner *show.Runner, ws *protocol.WsClient) *ShowService {
 	return &ShowService{
+		ws:     ws,
 		store:  store,
 		runner: runner,
 		media:  make(map[string]string),
@@ -42,7 +49,7 @@ func (s *ShowService) ListProjects(_ context.Context) ([]show.ShowProject, error
 }
 
 func (s *ShowService) SaveProject(_ context.Context, proj show.ShowProject) (show.ShowProject, error) {
-	return s.store.SaveProject(proj)
+	return s.store.SaveProject(show.WithPyroLayout(proj, s.ws.Snapshot()))
 }
 
 func (s *ShowService) LoadProject(_ context.Context, id string) (*show.ShowProject, error) {
@@ -55,7 +62,28 @@ func (s *ShowService) LoadProject(_ context.Context, id string) (*show.ShowProje
 }
 
 func (s *ShowService) DeleteProject(_ context.Context, id string) error {
-	return s.store.DeleteProject(id)
+	var mediaBase string
+	if proj, err := s.store.LoadProject(id); err == nil && proj != nil && proj.Audio != nil {
+		base := filepath.Base(strings.TrimSpace(proj.Audio.MediaKey))
+		if base != "" && base != "." && base != "/" {
+			mediaBase = base
+		}
+	}
+	if s.runner != nil {
+		s.runner.UnloadIfProject(id)
+	}
+	if err := s.store.DeleteProject(id); err != nil {
+		return err
+	}
+	if mediaBase != "" {
+		mediaPath := filepath.Join(s.store.Dir(), "media", mediaBase)
+		if _, err := os.Stat(mediaPath); os.IsNotExist(err) {
+			s.mu.Lock()
+			delete(s.media, mediaBase)
+			s.mu.Unlock()
+		}
+	}
+	return nil
 }
 
 func sanitizeExportFileName(name string) string {
@@ -138,7 +166,7 @@ func (s *ShowService) ExportProject(ctx context.Context, proj show.ShowProject) 
 		dstPath += ".mkpack"
 	}
 
-	exportProj := compactProjectForExport(proj)
+	exportProj := compactProjectForExport(show.WithPyroLayout(proj, s.ws.Snapshot()))
 
 	if strings.EqualFold(filepath.Ext(dstPath), ".json") {
 		projBytes, err := json.Marshal(exportProj)
@@ -260,8 +288,119 @@ func (s *ShowService) ImportProjectFile(_ context.Context, srcPath string) (*sho
 	return s.importProjectFromPath(clean)
 }
 
+func packEntryName(entry *zip.File) string {
+	return strings.TrimPrefix(strings.ReplaceAll(entry.Name, "\\", "/"), "/")
+}
+
+func findPackProject(files []*zip.File) (*zip.File, string) {
+	var root, nested *zip.File
+	var prefix string
+	var nestedCount int
+	var multipleDirs bool
+	for _, entry := range files {
+		name := packEntryName(entry)
+		if entry.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(name), ".json") {
+			continue
+		}
+		dir, base, inDir := strings.Cut(name, "/")
+		if !inDir {
+			if strings.EqualFold(name, "project.json") {
+				return entry, ""
+			}
+			if root == nil {
+				root = entry
+			}
+			continue
+		}
+		if strings.Contains(base, "/") || dir == "." || dir == ".." || strings.EqualFold(dir, "media") {
+			continue
+		}
+		if prefix != "" && prefix != dir+"/" {
+			multipleDirs = true
+		}
+		prefix = dir + "/"
+		nestedCount++
+		if nested == nil || strings.EqualFold(base, "project.json") {
+			nested = entry
+		}
+	}
+	if root != nil {
+		return root, ""
+	}
+	if nested == nil || multipleDirs || (nestedCount > 1 && !strings.EqualFold(packEntryName(nested), prefix+"project.json")) {
+		return nil, ""
+	}
+	return nested, prefix
+}
+
+func findPackMedia(files []*zip.File, prefix, key string) *zip.File {
+	want := filepath.Base(key)
+	var first *zip.File
+	for _, entry := range files {
+		name := strings.TrimPrefix(packEntryName(entry), prefix)
+		if entry.FileInfo().IsDir() || !strings.HasPrefix(strings.ToLower(name), "media/") {
+			continue
+		}
+		if filepath.Base(name) == want {
+			return entry
+		}
+		if first == nil {
+			first = entry
+		}
+	}
+	return first
+}
+
+func extractPackMedia(entry *zip.File, dir string) (string, error) {
+	key := filepath.Base(packEntryName(entry))
+	if key == "." || !filepath.IsLocal(key) {
+		return "", fmt.Errorf("演出包内音频文件名无效")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	src, err := entry.Open()
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	tmp, err := os.CreateTemp(dir, ".media-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	const maxAudioSize = 256 << 20
+	size, copyErr := io.Copy(tmp, io.LimitReader(src, maxAudioSize+1))
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	if size > maxAudioSize {
+		return "", fmt.Errorf("演出包音频超过 256 MiB 大小限制")
+	}
+	dst := filepath.Join(dir, key)
+	if err := os.Rename(tmp.Name(), dst); err != nil {
+		const sharingViolation = syscall.Errno(32)
+		if runtime.GOOS == "windows" && (os.IsPermission(err) || errors.Is(err, sharingViolation)) {
+			if info, statErr := os.Stat(dst); statErr == nil && info.Mode().IsRegular() && info.Size() == size {
+				return key, nil
+			}
+		}
+		return "", err
+	}
+	return key, nil
+}
+
 func (s *ShowService) importProjectFromPath(srcPath string) (*show.ShowProject, error) {
-	info, err := os.Stat(srcPath)
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -269,122 +408,59 @@ func (s *ShowService) importProjectFromPath(srcPath string) (*show.ShowProject, 
 		return nil, fmt.Errorf("不支持导入文件夹，请拖入 .mkpack 或 .json 文件")
 	}
 
-	f, err := os.Open(srcPath)
-	if err != nil {
-		return nil, err
-	}
 	var head [4]byte
-	n, _ := io.ReadFull(f, head[:])
-	_ = f.Close()
-
-	isZip := n == 4 && bytes.Equal(head[:], []byte{'P', 'K', 3, 4})
-	if !isZip {
-		ext := strings.ToLower(filepath.Ext(srcPath))
-		isZip = ext == ".mkpack" || ext == ".zip"
-	}
-
-	var proj show.ShowProject
-	if isZip {
-		zr, err := zip.OpenReader(srcPath)
+	n, _ := f.ReadAt(head[:], 0)
+	ext := strings.ToLower(filepath.Ext(srcPath))
+	var reader io.Reader = f
+	var files []*zip.File
+	var prefix string
+	if (n == 4 && bytes.Equal(head[:], []byte{'P', 'K', 3, 4})) || ext == ".mkpack" || ext == ".zip" {
+		zr, err := zip.NewReader(f, info.Size())
 		if err != nil {
 			return nil, fmt.Errorf("无法打开演出包：%w", err)
 		}
-		defer zr.Close()
-
-		var projEntry *zip.File
-		for _, zf := range zr.File {
-			if zf.FileInfo().IsDir() {
-				continue
-			}
-			cleanName := strings.TrimPrefix(strings.ReplaceAll(zf.Name, "\\", "/"), "/")
-			if strings.EqualFold(cleanName, "project.json") {
-				projEntry = zf
-				break
-			}
-			if projEntry == nil && strings.HasSuffix(strings.ToLower(cleanName), ".json") && !strings.Contains(cleanName, "/") {
-				projEntry = zf
-			}
-		}
-		if projEntry == nil {
+		files = zr.File
+		var entry *zip.File
+		entry, prefix = findPackProject(files)
+		if entry == nil {
 			return nil, fmt.Errorf("演出包内缺少 project.json")
 		}
-		rc, err := projEntry.Open()
+		rc, err := entry.Open()
 		if err != nil {
 			return nil, err
 		}
-		raw, err := io.ReadAll(io.LimitReader(rc, 32<<20))
-		_ = rc.Close()
-		if err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(raw, &proj); err != nil {
-			return nil, fmt.Errorf("演出工程 JSON 解析失败：%w", err)
-		}
-
-		if proj.Audio != nil && proj.Audio.MediaKey != "" {
-			wantBase := filepath.Base(proj.Audio.MediaKey)
-			var mediaEntry *zip.File
-			for _, zf := range zr.File {
-				if zf.FileInfo().IsDir() {
-					continue
-				}
-				cleanName := strings.TrimPrefix(strings.ReplaceAll(zf.Name, "\\", "/"), "/")
-				if !strings.HasPrefix(strings.ToLower(cleanName), "media/") {
-					continue
-				}
-				if filepath.Base(cleanName) == wantBase {
-					mediaEntry = zf
-					break
-				}
-				if mediaEntry == nil {
-					mediaEntry = zf
-				}
-			}
-			if mediaEntry != nil {
-				destKey := filepath.Base(strings.ReplaceAll(mediaEntry.Name, "\\", "/"))
-				if destKey != "" && destKey != "." && destKey != "/" {
-					mediaDir := filepath.Join(s.store.Dir(), "media")
-					if mkErr := os.MkdirAll(mediaDir, 0o755); mkErr == nil {
-						dstMedia := filepath.Join(mediaDir, destKey)
-						if mrc, openErr := mediaEntry.Open(); openErr == nil {
-							if outMedia, createErr := os.Create(dstMedia); createErr == nil {
-								_, copyErr := io.Copy(outMedia, io.LimitReader(mrc, 256<<20))
-								_ = outMedia.Close()
-								if copyErr == nil {
-									proj.Audio.MediaKey = destKey
-									s.mu.Lock()
-									s.media[destKey] = dstMedia
-									s.mu.Unlock()
-								}
-							}
-							_ = mrc.Close()
-						}
-					}
-				}
-			} else {
-				s.registerExistingMedia(proj.Audio.MediaKey, proj.Audio.FileName)
-			}
-		}
-	} else {
-		rf, err := os.Open(srcPath)
-		if err != nil {
-			return nil, err
-		}
-		raw, err := io.ReadAll(io.LimitReader(rf, 32<<20))
-		_ = rf.Close()
-		if err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(raw, &proj); err != nil {
-			return nil, fmt.Errorf("演出工程 JSON 解析失败：%w", err)
-		}
-		if proj.Audio != nil && proj.Audio.MediaKey != "" {
-			s.registerExistingMedia(proj.Audio.MediaKey, proj.Audio.FileName)
-		}
+		defer rc.Close()
+		reader = rc
 	}
 
+	const maxProjectSize = 128 << 20
+	raw, err := io.ReadAll(io.LimitReader(reader, maxProjectSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxProjectSize {
+		return nil, fmt.Errorf("演出工程 JSON 超过 128 MiB 大小限制")
+	}
+	proj, err := show.DecodeProject(raw)
+	if err != nil {
+		return nil, fmt.Errorf("演出工程 JSON 解析失败：%w", err)
+	}
+	if proj.Format == "monokit-compiled-show" {
+		return nil, fmt.Errorf("这是已编译演出文件（.mkshow.json），请导入演出工程文件（.mkproj.json 或 .mkpack）")
+	}
 	if proj.Format != "monokit-show-project" && len(proj.Tracks) == 0 && len(proj.Clips) == 0 && proj.DurationMs <= 0 {
 		return nil, fmt.Errorf("文件不是有效的 MonoKit 演出工程")
+	}
+
+	if proj.Audio != nil && proj.Audio.MediaKey != "" {
+		if entry := findPackMedia(files, prefix, proj.Audio.MediaKey); entry != nil {
+			key, err := extractPackMedia(entry, filepath.Join(s.store.Dir(), "media"))
+			if err != nil {
+				return nil, fmt.Errorf("演出包音频提取失败：%w", err)
+			}
+			proj.Audio.MediaKey = key
+		}
+		s.registerExistingMedia(proj.Audio.MediaKey, proj.Audio.FileName)
 	}
 
 	if strings.TrimSpace(proj.Name) == "" {
@@ -397,26 +473,12 @@ func (s *ShowService) importProjectFromPath(srcPath string) (*show.ShowProject, 
 		}
 		proj.Name = base
 	}
-	if strings.TrimSpace(proj.ID) == "" {
-		proj.ID = fmt.Sprintf("show-%d", time.Now().UnixMilli())
-	} else if _, existsErr := s.store.LoadProject(proj.ID); existsErr == nil {
-		proj.ID = fmt.Sprintf("show-%d", time.Now().UnixMilli())
-	}
 	if proj.DurationMs < 5000 {
 		proj.DurationMs = 30000
 	}
-	if proj.BaseStates == nil {
-		proj.BaseStates = make(map[string]protocol.LightingState)
-	}
-	if proj.Tracks == nil {
-		proj.Tracks = []show.TimelineTrack{}
-	}
-	if proj.Clips == nil {
-		proj.Clips = []show.TimelineClip{}
-	}
 	restoreCompactedProject(&proj)
 
-	saved, err := s.store.SaveProject(proj)
+	saved, err := s.store.SaveImportedProject(proj)
 	if err != nil {
 		return nil, err
 	}
@@ -430,9 +492,45 @@ func (s *ShowService) SyncProject(_ context.Context, proj show.ShowProject) (sho
 func (s *ShowService) Compile(_ context.Context, proj show.ShowProject) (show.CompileSummary, error) {
 	summary := s.runner.LoadProject(proj)
 	go func(p show.ShowProject) {
-		_, _ = s.store.SaveProject(p)
+		_, _ = s.store.SaveProject(show.WithPyroLayout(p, s.ws.Snapshot()))
 	}(proj)
 	return summary, nil
+}
+
+func (s *ShowService) Upload(ctx context.Context, proj show.ShowProject) error {
+	if !s.upload.TryLock() {
+		return fmt.Errorf("已有演出正在上传")
+	}
+	defer s.upload.Unlock()
+	session := s.ws.SessionGen()
+	if s.ws.Status().WsState != "connected" {
+		return fmt.Errorf("请先连接服务器")
+	}
+	payload, err := show.CompileForServer(ctx, proj, s.ws.Snapshot())
+	if err != nil {
+		return err
+	}
+	const chunk = 128 << 10
+	for offset := 0; offset < len(payload); offset += chunk {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if session != s.ws.SessionGen() {
+			return fmt.Errorf("服务器连接已改变，请重新上传")
+		}
+		part := payload[offset:min(offset+chunk, len(payload))]
+		result, err := s.ws.SendOpTimeout("show.upload", map[string]any{
+			"stageId": proj.StageID, "id": proj.ID, "offset": offset, "size": len(payload),
+			"chunk": base64.StdEncoding.EncodeToString(part),
+		}, 60*time.Second)
+		if err != nil {
+			return err
+		}
+		if !result.OK {
+			return fmt.Errorf("上传失败：%s", result.Message)
+		}
+	}
+	return nil
 }
 
 func (s *ShowService) BlackoutFixtures(_ context.Context, ids []string) {

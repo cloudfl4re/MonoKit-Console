@@ -36,6 +36,7 @@ type UdpClient struct {
 	lastStatusEmitMs int64
 	prevActive       bool
 	prevExt          bool
+	flushCh          chan struct{}
 	stopCh           chan struct{}
 }
 
@@ -80,6 +81,7 @@ func NewUdpClient(session UdpSessionPayload, fallbackHost string, onFrame func(U
 		outgoing:   outgoing,
 		states:     make(map[string]LightingState),
 		stateIsExt: make(map[string]bool),
+		flushCh:    make(chan struct{}, 1),
 		stopCh:     make(chan struct{}),
 	}
 	addr, err := net.ResolveUDPAddr("udp", c.endpoint)
@@ -233,6 +235,12 @@ func (c *UdpClient) recvLoop() {
 						c.dirty = true
 					}
 				}
+				if c.dirty {
+					select {
+					case c.flushCh <- struct{}{}:
+					default:
+					}
+				}
 			}
 		}
 		ext := c.extended
@@ -254,34 +262,55 @@ func (c *UdpClient) recvLoop() {
 }
 
 func (c *UdpClient) flushLoop() {
+	const minInterval = 16 * time.Millisecond
+	var lastEmit time.Time
 	ticker := time.NewTicker(45 * time.Millisecond)
 	defer ticker.Stop()
+
+	emitIfDirty := func() {
+		c.mu.Lock()
+		if !c.dirty {
+			c.mu.Unlock()
+			return
+		}
+		c.dirty = false
+		copied := make(map[string]LightingState, len(c.states))
+		for k, v := range c.states {
+			copied[k] = v
+		}
+		connected := c.lastSeenMs > 0 && time.Now().UnixMilli()-c.lastSeenMs <= 3000
+		serverTime := SmoothNowMs() + c.clockOffsetMs
+		c.mu.Unlock()
+
+		lastEmit = time.Now()
+		if c.onFrame != nil {
+			c.onFrame(UdpFramePayload{
+				ServerTimeMs: serverTime,
+				Connected:    connected,
+				Updates:      copied,
+			})
+		}
+	}
+
 	for {
 		select {
 		case <-c.stopCh:
 			return
+		case <-c.flushCh:
+			if !lastEmit.IsZero() {
+				if wait := minInterval - time.Since(lastEmit); wait > 0 {
+					timer := time.NewTimer(wait)
+					select {
+					case <-c.stopCh:
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+				}
+			}
+			emitIfDirty()
 		case <-ticker.C:
-			c.mu.Lock()
-			if !c.dirty {
-				c.mu.Unlock()
-				continue
-			}
-			c.dirty = false
-			copied := make(map[string]LightingState, len(c.states))
-			for k, v := range c.states {
-				copied[k] = v
-			}
-			connected := c.lastSeenMs > 0 && time.Now().UnixMilli()-c.lastSeenMs <= 3000
-			serverTime := SmoothNowMs() + c.clockOffsetMs
-			c.mu.Unlock()
-
-			if c.onFrame != nil {
-				c.onFrame(UdpFramePayload{
-					ServerTimeMs: serverTime,
-					Connected:    connected,
-					Updates:      copied,
-				})
-			}
+			emitIfDirty()
 		}
 	}
 }

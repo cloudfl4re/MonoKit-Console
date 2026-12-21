@@ -25,6 +25,7 @@ export interface EffectSpec {
   carouselCount: number
   carouselTicks: number
   instantSwitch: boolean
+  streamSmooth?: boolean
   start: number
 }
 
@@ -47,6 +48,76 @@ export interface LightingState {
 }
 
 export type FixtureKind = 'profile' | 'follow' | 'laser' | 'q7' | 'line'
+export const PYRO_KINDS = [
+  'flame_jet', 'triple_flame_jet', 'spark_fountain', 'smoke_jet', 'firework_launcher', 'confetti_cannon',
+] as const
+export const UNBOUND_PYRO_STAGE = '__unbound__'
+export type PyroKind = typeof PYRO_KINDS[number]
+export type PyroShape = 'random' | 'sphere' | 'willow' | 'ring'
+export type PyroMode = 'idle' | 'hold' | 'forward' | 'reverse' | 'center_out' | 'center_in'
+export type PyroAction = 'fire' | 'hold'
+
+export interface PyroCueState {
+  active: boolean
+  mode: PyroAction
+  triggerId?: number
+  patch?: PyroPatch
+}
+
+export interface PyroSettings {
+  length: number
+  duration: number
+  diameter: number
+  color: string
+  shape: PyroShape
+  width: number
+  dissipation: number
+  light: number
+  density: number
+  spread: number
+  fall: number
+  linger: number
+}
+
+export type PyroPatch = Partial<PyroSettings>
+
+export interface PyroDevice {
+  id: string
+  name: string
+  kind: PyroKind
+  stageId: string
+  groups: string[]
+  dimension: string
+  x: number
+  y: number
+  z: number
+  mount?: MountMode | string
+  facing?: string
+  yaw?: number
+  tilt?: number
+  loaded: boolean
+  active: boolean
+  settings: PyroSettings
+}
+
+export type PyroPlacement = Omit<PyroDevice, 'settings' | 'loaded' | 'active'> & {
+  settings?: PyroSettings
+}
+
+export interface PyroChannelTiming {
+  speed: number
+  gap: number
+  repeat: number
+}
+
+export interface PyroChannelState {
+  mode: PyroMode
+  loop: boolean
+  step: number
+  steps: number
+  timing: PyroChannelTiming
+}
+
 export type TrussKind =
   | 'truss'
   | 'truss_1'
@@ -85,6 +156,7 @@ export interface StageInfo {
   name: string
   createdAt: number
   fixtures: number
+  pyroDevices?: number
 }
 
 export interface GroupInfo {
@@ -119,7 +191,20 @@ export interface PlayerPos {
   id: string
 }
 
+export interface ServerShow {
+  id: string
+  stageId: string
+  name: string
+  durationMs: number
+  timeMs: number
+  status: 'stopped' | 'playing' | 'paused' | 'ended'
+}
+
 export interface Snapshot {
+  pyroAvailable?: boolean
+  pyroDevices?: PyroDevice[]
+  pyroChannels?: Record<string, Record<string, PyroChannelState>>
+  shows?: ServerShow[] | null
   type: string
   version: number
   revision: number
@@ -313,7 +398,10 @@ export interface ClipKeyframe {
 export interface TimelineClip {
   id: string
   trackId: string
-  kind: 'scene' | 'patch'
+  kind: 'scene' | 'patch' | 'pyro'
+  muted?: boolean
+  pyroAction?: PyroAction
+  pyroPatch?: PyroPatch
   label: string
   startMs: number
   durationMs: number
@@ -331,7 +419,7 @@ export interface TimelineClip {
 export interface TimelineTrack {
   id: string
   name: string
-  kind: 'scene' | 'fixture'
+  kind: 'scene' | 'fixture' | 'pyro'
   muted: boolean
   targetIds?: string[]
 }
@@ -375,6 +463,8 @@ export interface ShowProject {
   audio?: AudioTrackMeta
   markers?: TimelineMarker[]
   fixtureKinds?: Record<string, string>
+  pyroKinds?: Record<string, PyroKind>
+  pyroLayout?: PyroPlacement[]
   baseStates: Record<string, LightingState>
   tracks: TimelineTrack[]
   clips: TimelineClip[]
@@ -388,6 +478,8 @@ export interface CompileSummary {
 }
 
 export interface ShowFrameEvent {
+  pyroActive?: Record<string, boolean>
+  pyroCues?: Record<string, PyroCueState>
   reset: boolean
   playing: boolean
   timeMs: number
@@ -395,6 +487,7 @@ export interface ShowFrameEvent {
 }
 
 export interface CompiledShow {
+  pyroEvents?: { timeMs: number; deviceId: string; action: 'fire' | 'hold_on' | 'hold_off'; patch?: PyroPatch }[]
   format: string
   version: number
   projectId: string
@@ -435,4 +528,29 @@ export interface AppDirs {
   ScenesDir: string
   ShowsDir: string
   ConfigDir: string
+}
+
+export interface McpSettings {
+  enabled: boolean
+  host: string
+  port: number
+  token: string
+  autoStart: boolean
+}
+
+export interface McpStatus {
+  running: boolean
+  endpoint: string
+  host: string
+  port: number
+  authEnabled: boolean
+  activeSessions: number
+  requestCount: number
+  toolCount: number
+  lastError: string
+}
+
+export interface ShowProjectSyncEvent {
+  project: ShowProject
+  activate: boolean
 }

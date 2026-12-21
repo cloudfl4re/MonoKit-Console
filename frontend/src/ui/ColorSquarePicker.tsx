@@ -104,7 +104,7 @@ export function ColorSquarePicker({ color, onChange, compact = false }: ColorSqu
     }
   }
 
-  const hexLower = `#${cleanRgb.toString(16).padStart(6, '0')}`
+  const hex = formatHex(cleanRgb)
   const r = (cleanRgb >> 16) & 255
   const g = (cleanRgb >> 8) & 255
   const b = cleanRgb & 255
@@ -137,7 +137,7 @@ export function ColorSquarePicker({ color, onChange, compact = false }: ColorSqu
           style={{
             left: `${hsv.s * 100}%`,
             top: `${(1 - hsv.v) * 100}%`,
-            background: hexLower,
+            background: hex,
           }}
         />
       </div>
@@ -168,12 +168,12 @@ export function ColorSquarePicker({ color, onChange, compact = false }: ColorSqu
       <div className="mk-color-toolbar">
         <div
           className="mk-color-preview"
-          style={{ background: hexLower }}
+          style={{ background: hex }}
           title="打开系统取色器"
         >
           <input
             type="color"
-            value={hexLower}
+            value={hex}
             aria-label="系统取色器"
             onChange={(e) => commitHexInput(e.target.value)}
             style={{
@@ -223,10 +223,10 @@ export function ColorSquarePicker({ color, onChange, compact = false }: ColorSqu
             hexFocusedRef.current = false
             commitHexInput(hexText)
           }}
-          style={{ width: 92, height: 26, fontSize: 12 }}
+          style={{ width: 84, height: 26, fontSize: 12 }}
         />
-        <span className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginLeft: 'auto' }}>
-          {r}, {g}, {b}
+        <span className="mk-color-rgb tabular">
+          RGB {r}, {g}, {b}
         </span>
       </div>
 
@@ -237,8 +237,10 @@ export function ColorSquarePicker({ color, onChange, compact = false }: ColorSqu
             type="button"
             className={`mk-swatch-btn ${cleanRgb === sw ? 'selected' : ''}`}
             onClick={() => onChange(sw)}
-            style={{ background: `#${sw.toString(16).padStart(6, '0')}` }}
+            style={{ background: formatHex(sw) }}
             title={formatHex(sw)}
+            aria-label={formatHex(sw)}
+            aria-pressed={cleanRgb === sw}
           />
         ))}
       </div>

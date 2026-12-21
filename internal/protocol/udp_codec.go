@@ -389,6 +389,7 @@ func readExtStates(data []byte, count int) []UdpStateUpdate {
 			flowCount = int((packed >> 11) & 0x7ff)
 		}
 		instantSwitch := ((packed >> 10) & 1) != 0
+		streamSmooth := ((packed >> 9) & 1) != 0
 
 		out = append(out, UdpStateUpdate{
 			ID: FormatUUIDBytes(uuid),
@@ -433,6 +434,7 @@ func readExtStates(data []byte, count int) []UdpStateUpdate {
 					CarouselCount:    carouselCount,
 					CarouselTicks:    carouselTicks,
 					InstantSwitch:    instantSwitch,
+					StreamSmooth:     streamSmooth,
 					Start:            0,
 				},
 			},

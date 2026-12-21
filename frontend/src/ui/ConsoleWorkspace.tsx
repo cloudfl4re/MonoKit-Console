@@ -1,18 +1,22 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronRight, Plus, RotateCcw, Save, X, Zap } from 'lucide-react'
 import { COPY } from '../copy/strings'
-import { ConsoleAPI } from '../bridge/mygo'
+import { ConsoleAPI, hasBridge } from '../bridge/mygo'
 import { liveFrameBus } from '../engine/liveFrameBus'
 import type { CameraPreset, RenderMode } from '../engine/stageRenderer'
-import type {
-  ConnectionStatus,
-  ExportedSceneSummary,
-  Fixture,
-  LightingState,
-  SceneDocument,
-  Snapshot,
+import {
+  UNBOUND_PYRO_STAGE,
+  type ConnectionStatus,
+  type ExportedSceneSummary,
+  type Fixture,
+  type LightingState,
+  type SceneDocument,
+  type Snapshot,
 } from '../types/monokit'
 import { ColorSquarePicker } from './ColorSquarePicker'
+import { PyroBinder } from './PyroBinder'
+import { PyroConsole, usePyroSelection } from './PyroConsole'
+import { RulerSlider } from './RulerSlider'
 import { ViewportPanel } from './ViewportPanel'
 
 interface ConsoleWorkspaceProps {
@@ -32,7 +36,7 @@ interface ConsoleWorkspaceProps {
   onStageIdChange: (id: string) => void
   renderMode: RenderMode
   onRenderModeChange: (m: RenderMode) => void
-  onDetachPreview: () => void
+  onDetachPreview?: () => void
   cameraPresetSignal?: { preset: CameraPreset; seq: number }
   onCameraPreset?: (p: CameraPreset) => void
   onToast: (msg: string) => void
@@ -205,6 +209,8 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
 
   const stages = snapshot?.stages ?? []
   const effectiveStageId = stageId || stages[0]?.id || ''
+  const pyro = usePyroSelection(snapshot, effectiveStageId)
+  const connected = status?.wsState === 'connected'
 
   const inStageFixtures = useMemo(() => {
     const all = snapshot?.fixtures ?? []
@@ -337,16 +343,26 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
         }
       : baseCtrl
 
-  const dispatchOp = async (op: string, data: Record<string, unknown>, okNotice?: string) => {
+  const unboundPatchRejectedRef = useRef<string>('')
+  const dispatchOp = async (op: string, data: Record<string, unknown>) => {
+    if (!hasBridge()) return onToast('未连接服务端')
+    const isUnboundPyroOp = op.startsWith('pyro.') && (data.stageId === '' || data.stageId == null)
+    const sessionKey = status?.sessionId || ''
+    if (isUnboundPyroOp && op === 'pyro.patch' && unboundPatchRejectedRef.current === sessionKey && sessionKey !== '') {
+      return
+    }
     try {
       const res = await ConsoleAPI.sendOp(op, data)
       if (!res.ok) {
-        onToast(res.message || `操作失败 (${op})`)
-      } else if (okNotice) {
-        onToast(okNotice)
+        if (isUnboundPyroOp) {
+          if (op === 'pyro.patch') unboundPatchRejectedRef.current = sessionKey
+          onToast(COPY.pyro.unboundRejected)
+        } else {
+          onToast(res.message || '操作失败')
+        }
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '服务端未连接')
+      onToast(err instanceof Error ? err.message : '未连接服务端')
     }
   }
 
@@ -499,7 +515,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
 
   const st = primaryLiveState
   const eff = st?.effect
-  const showBeamCards = hasBeam(activeKind)
+  const showBeamControls = hasBeam(activeKind)
   const isLaser = activeKind === 'laser'
   const batchMode = targetIds.length > 1
   const allSelected = kindFixtures.length > 0 && selectedInKind.length === kindFixtures.length
@@ -528,6 +544,36 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
     )
   }
 
+  const stagePicker = (
+    <select
+      className="mk-select"
+      aria-label="舞台"
+      value={pyro.enabled && pyro.viewingUnbound ? UNBOUND_PYRO_STAGE : effectiveStageId}
+      onChange={(event) => {
+        const val = event.target.value
+        if (val === UNBOUND_PYRO_STAGE) {
+          pyro.setViewingUnbound(true)
+        } else {
+          pyro.setViewingUnbound(false)
+          onStageIdChange(val)
+        }
+      }}
+      style={{ minWidth: 132 }}
+    >
+      {!pyro.enabled && <option value="">{COPY.console.stageAll}</option>}
+      {stages.map((stage) => (
+        <option key={stage.id} value={stage.id}>
+          {stage.name} ({pyro.enabled ? stage.pyroDevices ?? 0 : stage.fixtures})
+        </option>
+      ))}
+      {pyro.enabled && pyro.unboundCount > 0 && (
+        <option value={UNBOUND_PYRO_STAGE}>
+          {COPY.pyro.unboundStage} ({pyro.unboundCount})
+        </option>
+      )}
+    </select>
+  )
+
   return (
     <div ref={splitRef} className="mk-split">
       <div style={{ width: `${splitPct}%`, minWidth: 280, height: '100%' }}>
@@ -541,9 +587,18 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
           snapshot={snapshot}
           showOverrides={null}
           optimisticOverrides={optimisticOverrides}
-          selectedIds={selectedIds}
-          onSelectFixture={onSelectFixtureFrom3D}
-          onSelectFixtures={onSelectFixturesFrom3D}
+          selectedIds={pyro.enabled ? [] : selectedIds}
+          selectedPyroIds={pyro.enabled ? pyro.ids : undefined}
+          pyroStageId={pyro.enabled && pyro.viewingUnbound ? UNBOUND_PYRO_STAGE : effectiveStageId}
+          onSelectPyro={pyro.selectFromViewport}
+          onSelectFixture={(id, additive) => {
+            pyro.setEnabled(false)
+            onSelectFixtureFrom3D(id, additive)
+          }}
+          onSelectFixtures={(ids, additive) => {
+            if (ids.length) pyro.setEnabled(false)
+            onSelectFixturesFrom3D(ids, additive)
+          }}
           renderMode={renderMode}
           onRenderModeChange={onRenderModeChange}
           status={status}
@@ -559,21 +614,47 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
       />
 
       <div className="mk-console-pane">
-        {/* Stage + Save Scene + Reset Type */}
+        {snapshot?.pyroAvailable && (
+          <div className="mk-bar mk-pyro-domains">
+            <div className="mk-segmented">
+              <button
+                type="button"
+                className={`mk-btn sm${!pyro.enabled ? ' active' : ''}`}
+                aria-pressed={!pyro.enabled}
+                onClick={() => pyro.setEnabled(false)}
+              >
+                {COPY.pyro.lighting}
+                <span className="tabular">{inStageFixtures.length}</span>
+              </button>
+              <button
+                type="button"
+                className={`mk-btn sm${pyro.enabled ? ' active' : ''}`}
+                aria-pressed={pyro.enabled}
+                onClick={() => pyro.setEnabled(true)}
+              >
+                {COPY.pyro.domain}
+                <span className="tabular">{pyro.totalVisibleCount}</span>
+              </button>
+            </div>
+            {pyro.enabled && stagePicker}
+            {pyro.enabled && connected && effectiveStageId && !pyro.viewingUnbound && (
+              <PyroBinder key={effectiveStageId} stageId={effectiveStageId} players={snapshot.players ?? []} onToast={onToast} />
+            )}
+          </div>
+        )}
+        {pyro.enabled ? (
+          <PyroConsole
+            key={pyro.viewingUnbound ? UNBOUND_PYRO_STAGE : effectiveStageId}
+            selection={pyro}
+            stageId={pyro.viewingUnbound ? '' : effectiveStageId}
+            channel={snapshot?.pyroChannels?.[pyro.viewingUnbound ? '' : effectiveStageId]?.[pyro.kind]}
+            online={active && connected && (pyro.viewingUnbound || !!effectiveStageId)}
+            send={dispatchOp}
+          />
+        ) : (
+        <>
         <div className="mk-bar">
-          <select
-            className="mk-select"
-            value={effectiveStageId}
-            onChange={(e) => onStageIdChange(e.target.value)}
-            style={{ minWidth: 132 }}
-          >
-            <option value="">{COPY.console.stageAll}</option>
-            {stages.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name} ({s.fixtures})
-              </option>
-            ))}
-          </select>
+          {stagePicker}
           {!creatingStage ? (
             <button
               type="button"
@@ -596,7 +677,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                 onChange={(e) => setNewStageName(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && newStageName.trim()) {
-                    void dispatchOp('stage.create', { name: newStageName.trim() }, '已创建舞台')
+                    void dispatchOp('stage.create', { name: newStageName.trim() })
                     setCreatingStage(false)
                   } else if (e.key === 'Escape') {
                     setCreatingStage(false)
@@ -612,7 +693,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                 aria-label="确认创建舞台"
                 onClick={() => {
                   if (!newStageName.trim()) return
-                  void dispatchOp('stage.create', { name: newStageName.trim() }, '已创建舞台')
+                  void dispatchOp('stage.create', { name: newStageName.trim() })
                   setCreatingStage(false)
                 }}
               >
@@ -643,11 +724,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
               className="mk-btn sm"
               disabled={!effectiveStageId || !sceneNameInput.trim()}
               onClick={() => {
-                void dispatchOp(
-                  'scene.save',
-                  { stageId: effectiveStageId, name: sceneNameInput.trim() },
-                  '已保存场景',
-                )
+                void dispatchOp('scene.save', { stageId: effectiveStageId, name: sceneNameInput.trim() })
                 setSceneNameInput('')
               }}
             >
@@ -659,11 +736,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
               className="mk-btn sm danger"
               disabled={!effectiveStageId}
               onClick={() =>
-                void dispatchOp(
-                  'controller.resetType',
-                  { stageId: effectiveStageId, kind: activeKind },
-                  '已重置',
-                )
+                void dispatchOp('controller.resetType', { stageId: effectiveStageId, kind: activeKind })
               }
             >
               <RotateCcw size={12} strokeWidth={1.5} />
@@ -697,7 +770,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                   type="button"
                   className="mk-btn sm"
                   onClick={() =>
-                    void dispatchOp('scene.apply', { id: sc.id, stageId: effectiveStageId }, `已加载 ${sc.name}`)
+                    void dispatchOp('scene.apply', { id: sc.id, stageId: effectiveStageId })
                   }
                 >
                   {sc.name}
@@ -722,15 +795,14 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
         {effectiveStageId && ctrl && (
           <div className="mk-stagger-strip">
             <span className="mk-stagger-label">{COPY.console.groupDelay}</span>
-            <input
-              className="mk-range"
-              type="range"
+            <RulerSlider
+              compact
+              title={COPY.console.groupDelay}
               min={0}
               max={40}
               step={1}
               value={ctrl.groupDelay}
-              onChange={(e) => patchCtrlSlider('groupDelay', Number(e.target.value))}
-              style={{ flex: 1, maxWidth: 260 }}
+              onChange={(ticks) => patchCtrlSlider('groupDelay', ticks)}
             />
             <span className="tabular mk-stagger-val">{ctrl.groupDelay} tick</span>
           </div>
@@ -782,6 +854,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                           if (el) el.indeterminate = someIn
                         }}
                         type="checkbox"
+                        aria-label={gName}
                         checked={allIn}
                         onChange={toggleGroupSelection}
                       />
@@ -824,17 +897,22 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
             {!st || !eff ? null : (
               <>
                 {/* Top Fixture Action Bar */}
-                <div className="mk-card">
-                  <div className="mk-card-head">
+                <div className="mk-section">
+                  <div className="mk-section-title">
                     <span>
-                      {batchMode
-                        ? `已选 ${targetIds.length} 盏`
-                        : `${primaryFixture?.name} (${primaryFixture?.x}, ${primaryFixture?.y}, ${primaryFixture?.z})`}
+                      {batchMode ? (
+                        <>已选 <span className="tabular">{targetIds.length}</span> 盏</>
+                      ) : (
+                        <>
+                          {primaryFixture?.name}{' '}
+                          <span className="tabular">({primaryFixture?.x}, {primaryFixture?.y}, {primaryFixture?.z})</span>
+                        </>
+                      )}
                     </span>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    <div className="mk-section-actions">
                       <button
                         type="button"
-                        className={`mk-btn sm ${st.enabled ? 'primary' : ''}`}
+                        className={`mk-btn sm ${st.enabled ? 'active' : ''}`}
                         onClick={() => patchTargets({ enabled: true, instant: true }, true)}
                       >
                         {COPY.console.switchOn}
@@ -904,11 +982,11 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                       type="button"
                       className="mk-btn sm"
                       onClick={() => {
-                        void dispatchOp(
-                          'fixture.setGroup',
-                          { stageId: effectiveStageId, ids: targetIds, group: groupInput.trim() },
-                          '已更新编组',
-                        )
+                        void dispatchOp('fixture.setGroup', {
+                          stageId: effectiveStageId,
+                          ids: targetIds,
+                          group: groupInput.trim(),
+                        })
                       }}
                     >
                       {COPY.console.applyGroup}
@@ -918,10 +996,10 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
 
                 {/* Follow Card (Follow Only) */}
                 {activeKind === 'follow' && (
-                  <div className="mk-card">
-                    <div className="mk-card-head">
+                  <div className="mk-section">
+                    <div className="mk-section-title">
                       <span>{COPY.console.followSection}</span>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div className="mk-section-actions">
                         <span
                           className={`mk-pill ${st.followTarget ? (primaryFixture?.followSuppressed ? 'warn' : 'ok') : ''}`}
                         >
@@ -956,18 +1034,18 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                         )
                       })}
                       {(snapshot?.players?.length ?? 0) === 0 && (
-                        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>暂无在线玩家</span>
+                        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>无在线玩家</span>
                       )}
                     </div>
                   </div>
                 )}
 
                 {/* Motion Card (profile / laser / follow only) */}
-                {showBeamCards && (
-                  <div className="mk-card">
-                    <div className="mk-card-head">
+                {showBeamControls && (
+                  <div className="mk-section">
+                    <div className="mk-section-title">
                       <span>{COPY.console.motionSection}</span>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <div className="mk-section-actions">
                         <div className="mk-chip-row">
                           {COPY.console.movements.map((mv) => (
                             <button
@@ -991,89 +1069,59 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                     </div>
 
                     <div className="mk-field-grid">
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.pan}</span>
-                          <span className="tabular">{Math.round(st.pan)}°</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={-180}
-                          max={180}
-                          step={1}
-                          value={st.pan}
-                          onChange={(e) => patchTargets({ pan: Number(e.target.value) })}
-                        />
-                      </div>
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.tilt}</span>
-                          <span className="tabular">{Math.round(st.tilt)}°</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={-90}
-                          max={90}
-                          step={1}
-                          value={st.tilt}
-                          onChange={(e) => patchTargets({ tilt: Number(e.target.value) })}
-                        />
-                      </div>
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.amplitude}</span>
-                          <span className="tabular">{Math.round(eff.amplitude)}°</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={0}
-                          max={180}
-                          step={1}
-                          value={eff.amplitude}
-                          onChange={(e) => patchTargets({ effect: { amplitude: Number(e.target.value) } })}
-                        />
-                      </div>
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.freq}</span>
-                          <span className="tabular">{eff.freq.toFixed(2)}</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.01}
-                          value={eff.freq}
-                          onChange={(e) => patchTargets({ effect: { freq: Number(e.target.value) } })}
-                        />
-                      </div>
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.rotateSpeed}</span>
-                          <span className="tabular">{eff.rotateSpeed.toFixed(1)}</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={-45}
-                          max={45}
-                          step={0.5}
-                          value={eff.rotateSpeed}
-                          onChange={(e) => patchTargets({ effect: { rotateSpeed: Number(e.target.value) } })}
-                        />
-                      </div>
+                      <RulerSlider
+                        label={COPY.console.pan}
+                        valueText={`${Math.round(st.pan)}°`}
+                        min={-180}
+                        max={180}
+                        step={1}
+                        value={st.pan}
+                        onChange={(pan) => patchTargets({ pan })}
+                      />
+                      <RulerSlider
+                        label={COPY.console.tilt}
+                        valueText={`${Math.round(st.tilt)}°`}
+                        min={-90}
+                        max={90}
+                        step={1}
+                        value={st.tilt}
+                        onChange={(tilt) => patchTargets({ tilt })}
+                      />
+                      <RulerSlider
+                        label={COPY.console.amplitude}
+                        valueText={`${Math.round(eff.amplitude)}°`}
+                        min={0}
+                        max={180}
+                        step={1}
+                        value={eff.amplitude}
+                        onChange={(amplitude) => patchTargets({ effect: { amplitude } })}
+                      />
+                      <RulerSlider
+                        label={COPY.console.freq}
+                        valueText={eff.freq.toFixed(2)}
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={eff.freq}
+                        onChange={(freq) => patchTargets({ effect: { freq } })}
+                      />
+                      <RulerSlider
+                        label={COPY.console.rotateSpeed}
+                        valueText={eff.rotateSpeed.toFixed(1)}
+                        min={-45}
+                        max={45}
+                        step={0.5}
+                        value={eff.rotateSpeed}
+                        onChange={(rotateSpeed) => patchTargets({ effect: { rotateSpeed } })}
+                      />
                     </div>
                   </div>
                 )}
 
                 {/* Laser Card OR Beam Card (profile/follow) OR Brightness Mode Card (q7/line) */}
                 {isLaser ? (
-                  <div className="mk-card">
-                    <div className="mk-card-head">
+                  <div className="mk-section">
+                    <div className="mk-section-title">
                       <span>{COPY.console.laserSection}</span>
                       <div className="mk-chip-row">
                         <button
@@ -1093,89 +1141,60 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                       </div>
                     </div>
                     <div className="mk-field-grid">
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.beamLength}</span>
-                          <span className="tabular">{st.length.toFixed(1)} 格</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={1}
-                          max={64}
-                          step={0.5}
-                          value={st.length}
-                          onChange={(e) => patchTargets({ length: Number(e.target.value) })}
-                        />
-                      </div>
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.beamCount}</span>
-                          <span className="tabular">{st.beamCount}</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={1}
-                          max={32}
-                          step={1}
-                          value={st.beamCount}
-                          onChange={(e) => patchTargets({ beamCount: Number(e.target.value) })}
-                        />
-                      </div>
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.fanAngle}</span>
-                          <span className="tabular">{Math.round(st.fanAngle)}°</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={0}
-                          max={180}
-                          step={1}
-                          value={st.fanAngle}
-                          onChange={(e) => patchTargets({ fanAngle: Number(e.target.value) })}
-                        />
-                      </div>
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.fanRoll}</span>
-                          <span className="tabular">{Math.round(st.fanRoll)}°</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={-180}
-                          max={180}
-                          step={1}
-                          value={st.fanRoll}
-                          onChange={(e) => patchTargets({ fanRoll: Number(e.target.value) })}
-                        />
-                      </div>
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.thickness}</span>
-                          <span className="tabular">{st.thickness.toFixed(3)}</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={0.01}
-                          max={0.5}
-                          step={0.005}
-                          value={st.thickness}
-                          onChange={(e) => patchTargets({ thickness: Number(e.target.value) })}
-                        />
-                      </div>
+                      <RulerSlider
+                        label={COPY.console.beamLength}
+                        valueText={`${st.length.toFixed(1)} 格`}
+                        min={1}
+                        max={64}
+                        step={0.5}
+                        value={st.length}
+                        onChange={(length) => patchTargets({ length })}
+                      />
+                      <RulerSlider
+                        label={COPY.console.beamCount}
+                        valueText={st.beamCount}
+                        min={1}
+                        max={32}
+                        step={1}
+                        value={st.beamCount}
+                        onChange={(beamCount) => patchTargets({ beamCount })}
+                      />
+                      <RulerSlider
+                        label={COPY.console.fanAngle}
+                        valueText={`${Math.round(st.fanAngle)}°`}
+                        min={0}
+                        max={180}
+                        step={1}
+                        value={st.fanAngle}
+                        onChange={(fanAngle) => patchTargets({ fanAngle })}
+                      />
+                      <RulerSlider
+                        label={COPY.console.fanRoll}
+                        valueText={`${Math.round(st.fanRoll)}°`}
+                        min={-180}
+                        max={180}
+                        step={1}
+                        value={st.fanRoll}
+                        onChange={(fanRoll) => patchTargets({ fanRoll })}
+                      />
+                      <RulerSlider
+                        label={COPY.console.thickness}
+                        valueText={st.thickness.toFixed(3)}
+                        min={0.01}
+                        max={0.5}
+                        step={0.005}
+                        value={st.thickness}
+                        onChange={(thickness) => patchTargets({ thickness })}
+                      />
                     </div>
-                    <div className="mk-bar" style={{ padding: '6px 0 0', borderBottom: 'none' }}>
+                    <div className="mk-chip-row">
                       <button
                         type="button"
                         className={`mk-btn sm ${eff.strobe ? 'active' : ''}`}
+                        aria-pressed={eff.strobe}
                         onClick={() => patchTargets({ effect: { strobe: !eff.strobe } }, true)}
                       >
-                        {eff.strobe ? COPY.console.strobeOn : COPY.console.strobeOff}
+                        频闪
                       </button>
                       <button
                         type="button"
@@ -1205,28 +1224,22 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                         <Zap size={13} strokeWidth={1.5} />
                         {COPY.console.holdStrobe}
                       </button>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}>
-                        <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                          {COPY.console.strobeTicks}
-                        </span>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={1}
-                          max={40}
-                          step={1}
-                          value={eff.strobeTicks}
-                          onChange={(e) => patchTargets({ effect: { strobeTicks: Number(e.target.value) } })}
-                        />
-                        <span className="tabular" style={{ fontSize: 11.5 }}>{eff.strobeTicks} tick</span>
-                      </div>
                     </div>
+                    <RulerSlider
+                      label={COPY.console.strobeTicks}
+                      valueText={`${eff.strobeTicks} tick`}
+                      min={1}
+                      max={40}
+                      step={1}
+                      value={eff.strobeTicks}
+                      onChange={(strobeTicks) => patchTargets({ effect: { strobeTicks } })}
+                    />
                   </div>
                 ) : (
-                  <div className="mk-card">
-                    <div className="mk-card-head">
-                      <span>{showBeamCards ? COPY.console.beamSection : COPY.console.brightnessModeSection}</span>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <div className="mk-section">
+                    <div className="mk-section-title">
+                      <span>{showBeamControls ? COPY.console.beamSection : COPY.console.brightnessModeSection}</span>
+                      <div className="mk-section-actions">
                         <div className="mk-chip-row">
                           {COPY.console.brightnessEffects.map((b) => (
                             <button
@@ -1281,75 +1294,51 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                       </div>
                     </div>
 
-                    {showBeamCards && (
+                    {showBeamControls && (
                       <div className="mk-field-grid">
-                        <div className="mk-slider-row">
-                          <div className="mk-slider-label">
-                            <span>{COPY.console.beamLength}</span>
-                            <span className="tabular">{st.length.toFixed(1)} 格</span>
-                          </div>
-                          <input
-                            className="mk-range"
-                            type="range"
-                            min={1}
-                            max={64}
-                            step={0.5}
-                            value={st.length}
-                            onChange={(e) => patchTargets({ length: Number(e.target.value) })}
-                          />
-                        </div>
-                        <div className="mk-slider-row">
-                          <div className="mk-slider-label">
-                            <span>{COPY.console.beamAngle}</span>
-                            <span className="tabular">{st.angle.toFixed(0)}°</span>
-                          </div>
-                          <input
-                            className="mk-range"
-                            type="range"
-                            min={0.5}
-                            max={90}
-                            step={0.5}
-                            value={st.angle}
-                            onChange={(e) => patchTargets({ angle: Number(e.target.value) })}
-                          />
-                        </div>
+                        <RulerSlider
+                          label={COPY.console.beamLength}
+                          valueText={`${st.length.toFixed(1)} 格`}
+                          min={1}
+                          max={64}
+                          step={0.5}
+                          value={st.length}
+                          onChange={(length) => patchTargets({ length })}
+                        />
+                        <RulerSlider
+                          label={COPY.console.beamAngle}
+                          valueText={`${st.angle.toFixed(0)}°`}
+                          min={0.5}
+                          max={90}
+                          step={0.5}
+                          value={st.angle}
+                          onChange={(angle) => patchTargets({ angle })}
+                        />
                       </div>
                     )}
 
                     {brightnessMode === 'BREATHE' && (
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.breathePeriod}</span>
-                          <span className="tabular">{eff.breathePeriod.toFixed(1)} s</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={0.5}
-                          max={12}
-                          step={0.1}
-                          value={eff.breathePeriod}
-                          onChange={(e) => patchTargets({ effect: { breathePeriod: Number(e.target.value) } })}
-                        />
-                      </div>
+                      <RulerSlider
+                        label={COPY.console.breathePeriod}
+                        valueText={`${eff.breathePeriod.toFixed(1)} s`}
+                        min={0.5}
+                        max={12}
+                        step={0.1}
+                        value={eff.breathePeriod}
+                        onChange={(breathePeriod) => patchTargets({ effect: { breathePeriod } })}
+                      />
                     )}
 
                     {brightnessMode === 'STROBE' && (
-                      <div className="mk-slider-row">
-                        <div className="mk-slider-label">
-                          <span>{COPY.console.strobeTicks}</span>
-                          <span className="tabular">{eff.strobeTicks} tick</span>
-                        </div>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={1}
-                          max={40}
-                          step={1}
-                          value={eff.strobeTicks}
-                          onChange={(e) => patchTargets({ effect: { strobeTicks: Number(e.target.value) } })}
-                        />
-                      </div>
+                      <RulerSlider
+                        label={COPY.console.strobeTicks}
+                        valueText={`${eff.strobeTicks} tick`}
+                        min={1}
+                        max={40}
+                        step={1}
+                        value={eff.strobeTicks}
+                        onChange={(strobeTicks) => patchTargets({ effect: { strobeTicks } })}
+                      />
                     )}
 
                     {brightnessMode === 'FLOW' && (
@@ -1370,51 +1359,33 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                           ))}
                         </div>
                         <div className="mk-field-grid">
-                          <div className="mk-slider-row">
-                            <div className="mk-slider-label">
-                              <span>{COPY.console.flowSpeed}</span>
-                              <span className="tabular">{eff.flowSpeed.toFixed(1)} 盏/秒</span>
-                            </div>
-                            <input
-                              className="mk-range"
-                              type="range"
-                              min={0.5}
-                              max={20}
-                              step={0.5}
-                              value={eff.flowSpeed}
-                              onChange={(e) => patchTargets({ effect: { flowSpeed: Number(e.target.value) } })}
-                            />
-                          </div>
-                          <div className="mk-slider-row">
-                            <div className="mk-slider-label">
-                              <span>{COPY.console.flowWidth}</span>
-                              <span className="tabular">{eff.flowWidth.toFixed(2)} 盏</span>
-                            </div>
-                            <input
-                              className="mk-range"
-                              type="range"
-                              min={1}
-                              max={12}
-                              step={0.25}
-                              value={eff.flowWidth}
-                              onChange={(e) => patchTargets({ effect: { flowWidth: Number(e.target.value) } })}
-                            />
-                          </div>
-                          <div className="mk-slider-row">
-                            <div className="mk-slider-label">
-                              <span>{COPY.console.flowGap}</span>
-                              <span className="tabular">{eff.flowGap.toFixed(2)} 盏</span>
-                            </div>
-                            <input
-                              className="mk-range"
-                              type="range"
-                              min={0.5}
-                              max={12}
-                              step={0.25}
-                              value={eff.flowGap}
-                              onChange={(e) => patchTargets({ effect: { flowGap: Number(e.target.value) } })}
-                            />
-                          </div>
+                          <RulerSlider
+                            label={COPY.console.flowSpeed}
+                            valueText={`${eff.flowSpeed.toFixed(1)} 盏/秒`}
+                            min={0.5}
+                            max={20}
+                            step={0.5}
+                            value={eff.flowSpeed}
+                            onChange={(flowSpeed) => patchTargets({ effect: { flowSpeed } })}
+                          />
+                          <RulerSlider
+                            label={COPY.console.flowWidth}
+                            valueText={`${eff.flowWidth.toFixed(2)} 盏`}
+                            min={1}
+                            max={12}
+                            step={0.25}
+                            value={eff.flowWidth}
+                            onChange={(flowWidth) => patchTargets({ effect: { flowWidth } })}
+                          />
+                          <RulerSlider
+                            label={COPY.console.flowGap}
+                            valueText={`${eff.flowGap.toFixed(2)} 盏`}
+                            min={0.5}
+                            max={12}
+                            step={0.25}
+                            value={eff.flowGap}
+                            onChange={(flowGap) => patchTargets({ effect: { flowGap } })}
+                          />
                         </div>
                       </>
                     )}
@@ -1422,8 +1393,8 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                 )}
 
                 {/* Color Card */}
-                <div className="mk-card">
-                  <div className="mk-card-head">
+                <div className="mk-section">
+                  <div className="mk-section-title">
                     <span>{COPY.console.colorSection}</span>
                     <div className="mk-chip-row">
                       {COPY.console.colorModes.map((m) => (
@@ -1441,88 +1412,60 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
 
                   <ColorSquarePicker color={st.color} onChange={(c) => patchTargets({ color: c })} />
 
-                  <div className="mk-field-grid">
-                    <div className="mk-slider-row">
-                      <div className="mk-slider-label">
-                        <span>{COPY.console.intensity}</span>
-                        <span className="tabular">{Math.round(st.intensity * 255)}</span>
-                      </div>
-                      <input
-                        className="mk-range"
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.01}
-                        value={st.intensity}
-                        onChange={(e) => patchTargets({ intensity: Number(e.target.value) })}
-                      />
-                    </div>
-                    <div className="mk-slider-row">
-                      <div className="mk-slider-label">
-                        <span>{COPY.console.hsvSpeed}</span>
-                        <span className="tabular">{eff.hsvSpeed.toFixed(1)}</span>
-                      </div>
-                      <input
-                        className="mk-range"
-                        type="range"
+                  <RulerSlider
+                    label={COPY.console.intensity}
+                    valueText={Math.round(st.intensity * 255)}
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={st.intensity}
+                    onChange={(intensity) => patchTargets({ intensity })}
+                  />
+                  {eff.colorMode === 'HSV_GRADIENT' && (
+                    <div className="mk-field-grid">
+                      <RulerSlider
+                        label={COPY.console.hsvSpeed}
+                        valueText={eff.hsvSpeed.toFixed(1)}
                         min={0}
                         max={30}
                         step={0.5}
                         value={eff.hsvSpeed}
-                        onChange={(e) => patchTargets({ effect: { hsvSpeed: Number(e.target.value) } })}
+                        onChange={(hsvSpeed) => patchTargets({ effect: { hsvSpeed } })}
                       />
-                    </div>
-                    <div className="mk-slider-row">
-                      <div className="mk-slider-label">
-                        <span>{COPY.console.hsvPhase}</span>
-                        <span className="tabular">{Math.round(eff.phase)}°</span>
-                      </div>
-                      <input
-                        className="mk-range"
-                        type="range"
+                      <RulerSlider
+                        label={COPY.console.hsvPhase}
+                        valueText={`${Math.round(eff.phase)}°`}
                         min={0}
                         max={360}
                         step={5}
                         value={eff.phase}
-                        onChange={(e) => patchTargets({ effect: { phase: Number(e.target.value) } })}
+                        onChange={(phase) => patchTargets({ effect: { phase } })}
                       />
-                    </div>
-                    <div className="mk-slider-row">
-                      <div className="mk-slider-label">
-                        <span>{COPY.console.hsvSat}</span>
-                        <span className="tabular">{eff.saturation.toFixed(2)}</span>
-                      </div>
-                      <input
-                        className="mk-range"
-                        type="range"
+                      <RulerSlider
+                        label={COPY.console.hsvSat}
+                        valueText={eff.saturation.toFixed(2)}
                         min={0}
                         max={1}
                         step={0.01}
                         value={eff.saturation}
-                        onChange={(e) => patchTargets({ effect: { saturation: Number(e.target.value) } })}
+                        onChange={(saturation) => patchTargets({ effect: { saturation } })}
                       />
-                    </div>
-                    <div className="mk-slider-row">
-                      <div className="mk-slider-label">
-                        <span>{COPY.console.hsvVal}</span>
-                        <span className="tabular">{eff.value.toFixed(2)}</span>
-                      </div>
-                      <input
-                        className="mk-range"
-                        type="range"
+                      <RulerSlider
+                        label={COPY.console.hsvVal}
+                        valueText={eff.value.toFixed(2)}
                         min={0}
                         max={1}
                         step={0.01}
                         value={eff.value}
-                        onChange={(e) => patchTargets({ effect: { value: Number(e.target.value) } })}
+                        onChange={(value) => patchTargets({ effect: { value } })}
                       />
                     </div>
-                  </div>
+                  )}
                 </div>
 
                 {/* Placement & Cluster Controllers */}
-                <div className="mk-card">
-                  <div className="mk-card-head">
+                <div className="mk-section">
+                  <div className="mk-section-title">
                     <span>{COPY.console.placementSection}</span>
                   </div>
                   <div className="mk-chip-row">
@@ -1579,15 +1522,19 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                   </div>
 
                   {effectiveStageId && ctrl && (
-                    <div className="mk-slider-row">
-                      <div className="mk-slider-label">
-                        <span>{COPY.console.carouselTicks}</span>
-                        <span className="tabular">{ctrl.carouselTicks} tick</span>
-                      </div>
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <RulerSlider
+                      label={COPY.console.carouselTicks}
+                      valueText={`${ctrl.carouselTicks} tick`}
+                      min={1}
+                      max={40}
+                      step={1}
+                      value={ctrl.carouselTicks}
+                      onChange={(ticks) => patchCtrlSlider('carouselTicks', ticks)}
+                      rightSlot={
                         <button
                           type="button"
                           className={`mk-btn sm ${ctrl.carouselEnabled ? 'active' : ''}`}
+                          aria-pressed={ctrl.carouselEnabled}
                           onClick={() =>
                             void dispatchOp('controller.carousel', {
                               stageId: effectiveStageId,
@@ -1599,23 +1546,16 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
                         >
                           {COPY.console.carousel}
                         </button>
-                        <input
-                          className="mk-range"
-                          type="range"
-                          min={1}
-                          max={40}
-                          step={1}
-                          value={ctrl.carouselTicks}
-                          onChange={(e) => patchCtrlSlider('carouselTicks', Number(e.target.value))}
-                        />
-                      </div>
-                    </div>
+                      }
+                    />
                   )}
                 </div>
               </>
             )}
           </div>
         </div>
+        </>
+        )}
       </div>
     </div>
   )
@@ -1640,32 +1580,24 @@ const FixtureRow = memo(function FixtureRow({
 }) {
   const hex = `#${(color & 0xffffff).toString(16).padStart(6, '0')}`
   return (
-    <div
-      className={`mk-fixture-item ${checked ? 'selected' : ''}`}
-      style={{ padding: '4px 6px', gap: 6 }}
-    >
+    <div className={`mk-fixture-item ${checked ? 'selected' : ''}`}>
       <input
         type="checkbox"
+        aria-label={name}
         checked={checked}
         onChange={() => onToggleCheck(id)}
-        style={{ cursor: 'pointer', flexShrink: 0 }}
       />
       <button
         type="button"
         className="mk-fixture-main"
         onClick={() => onFocus(id)}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-          <span className="mk-swatch-dot" style={{ background: enabled ? hex : '#2c303a' }} />
-          <span style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {name}
-          </span>
-        </div>
-        <span
-          className="tabular"
-          style={{ fontSize: 11, color: enabled ? 'var(--ok)' : 'var(--text-muted)' }}
-        >
-          {enabled ? '开' : '关'}
+        <span className="mk-swatch-dot" style={{ background: enabled ? hex : 'var(--mk-key)' }} />
+        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {name}
+        </span>
+        <span className={`mk-fixture-state tabular ${enabled ? 'on' : ''}`}>
+          {enabled ? 'ON' : 'OFF'}
         </span>
       </button>
     </div>
