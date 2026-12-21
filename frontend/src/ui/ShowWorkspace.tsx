@@ -9,6 +9,8 @@ import {
   Download,
   FileAudio,
   Flag,
+  FolderOpen,
+  Layers,
   Link2,
   Lock,
   Magnet,
@@ -83,6 +85,7 @@ import type {
   ExportedSceneSummary,
   KeyframeEasing,
   PlaybackState,
+  PlayerPos,
   PyroKind,
   SceneDocument,
   ShowProject,
@@ -91,6 +94,15 @@ import type {
   TimelineMarker,
   TimelineTrack,
 } from '../types/monokit'
+import {
+  buildProjectStageIndex,
+  extractSceneStages,
+  formatStageDisplayName,
+  projectStageIndexEqual,
+  resolveProjectStage,
+  type ProjectStageIndex,
+  type ResolvedProjectStage,
+} from '../engine/projectStage'
 import { ShowStagingPanel, type ElementKeyframeControls } from './ShowStagingPanel'
 import { PYRO_KINDS } from '../types/monokit'
 import { filterPyroPatch } from './PyroParameters'
@@ -112,6 +124,8 @@ interface ShowWorkspaceProps {
   onSelectFixtureFrom3D: (id: string, additive: boolean) => void
   onSelectFixturesFrom3D: (ids: string[], additive: boolean) => void
   stageId: string
+  onStageIdChange: (id: string) => void
+  onOpenConnection?: () => void
   renderMode: RenderMode
   onRenderModeChange: (m: RenderMode) => void
   playback: PlaybackState | null
@@ -229,6 +243,8 @@ function cloneTimeline(p: ShowProject): ProjectHistoryEntry {
 
 const EMPTY_INDEXED_CLIPS: readonly IndexedTrackClip[] = []
 const EMPTY_SELECTED_IDS: readonly string[] = []
+const EMPTY_IDS: string[] = []
+const EMPTY_PLAYERS: PlayerPos[] = []
 const EMPTY_MARKERS: TimelineMarker[] = []
 const clipKeyframesCache = new WeakMap<TimelineClip, IndexedKeyframe[]>()
 
@@ -254,6 +270,26 @@ function getIndexedKeyframes(c: TimelineClip): IndexedKeyframe[] {
   }))
   clipKeyframesCache.set(c, out)
   return out
+}
+
+const EMPTY_PROJECT_ID = '__empty__'
+
+function makeEmptyPlaceholderProject(): ShowProject {
+  return {
+    format: 'monokit-show-project',
+    version: 1,
+    id: EMPTY_PROJECT_ID,
+    name: '',
+    stageId: '',
+    sceneName: '',
+    durationMs: 30000,
+    bpm: 120,
+    stepMs: 50,
+    updatedAt: 0,
+    baseStates: {},
+    tracks: [],
+    clips: [],
+  }
 }
 
 function makeDefaultProject(stageId: string, sceneName: string): ShowProject {
@@ -326,6 +362,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   onSelectFixtureFrom3D,
   onSelectFixturesFrom3D,
   stageId,
+  onStageIdChange,
+  onOpenConnection,
   renderMode,
   onRenderModeChange,
   playback: localPlayback,
@@ -337,23 +375,78 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   onCameraPreset,
   onToast,
 }: ShowWorkspaceProps) {
-  const effectiveStageId = stageId || snapshot?.stages?.[0]?.id || ''
+  const bridgeAvailable = hasBridge()
+  const connected = bridgeAvailable && status?.wsState === 'connected'
+  const offlineStages = useMemo(() => extractSceneStages(sceneDoc), [sceneDoc])
+  const [offlineStageId, setOfflineStageId] = useState('')
+
+  useEffect(() => {
+    if (offlineStages.length === 0) {
+      if (offlineStageId !== '') setOfflineStageId('')
+      return
+    }
+    if (!offlineStageId || !offlineStages.some((s) => s.id === offlineStageId)) {
+      setOfflineStageId(offlineStages[0].id)
+    }
+  }, [offlineStages, offlineStageId])
+
+  const effectiveStageId = connected
+    ? (snapshot?.stages?.some((s) => s.id === stageId) ? stageId : '')
+    : offlineStageId
   const stageRef = useRef(effectiveStageId)
   stageRef.current = effectiveStageId
+  const connectedRef = useRef(connected)
+  connectedRef.current = connected
+  const localPlaybackRef = useRef(localPlayback)
+  localPlaybackRef.current = localPlayback
   const autosave = useProjectAutosave(onToast)
 
   const [projects, setProjects] = useState<ShowProject[]>([])
-  const [project, setProject] = useState<ShowProject>(() =>
-    makeDefaultProject(effectiveStageId, activeSceneName),
-  )
-  const saveState = autosave.states[project.id]
+  const [projectsLoaded, setProjectsLoaded] = useState(() => !hasBridge())
+  const [hasActiveProject, setHasActiveProject] = useState(false)
+  const hasActiveProjectRef = useRef(hasActiveProject)
+  hasActiveProjectRef.current = hasActiveProject
+  const [pendingOpenProjectId, setPendingOpenProjectId] = useState('')
+  const [allProjectsOpen, setAllProjectsOpen] = useState(false)
+  const allProjectsOpenRef = useRef(allProjectsOpen)
+  allProjectsOpenRef.current = allProjectsOpen
+
+  const [project, setProject] = useState<ShowProject>(() => makeEmptyPlaceholderProject())
+  const saveState = hasActiveProject ? autosave.states[project.id] : undefined
   const [uploading, setUploading] = useState(false)
   const [localProject, setLocalProject] = useState('')
   const [serverDirtyKey, setServerDirtyKey] = useState('')
   const projectKey = effectiveStageId + '/' + project.id
-  const bridgeAvailable = hasBridge()
-  const connected = bridgeAvailable && status?.wsState === 'connected'
-  const uploaded = snapshot?.shows?.find((s) => s.stageId === effectiveStageId && s.id === project.id)
+  const prevStageIndexRef = useRef<ProjectStageIndex | null>(null)
+  const stageIndex = useMemo(() => {
+    const next = buildProjectStageIndex(snapshot, connected, scenes, sceneDoc)
+    const prev = prevStageIndexRef.current
+    if (prev && projectStageIndexEqual(prev, next)) {
+      return prev
+    }
+    prevStageIndexRef.current = next
+    return next
+  }, [snapshot, connected, scenes, sceneDoc])
+  const stageIndexRef = useRef(stageIndex)
+  stageIndexRef.current = stageIndex
+  const projectStageById = useMemo(() => {
+    const map = new Map<string, ResolvedProjectStage>()
+    for (const item of projects) {
+      map.set(item.id, resolveProjectStage(item, stageIndex))
+    }
+    return map
+  }, [projects, stageIndex])
+  const projectStageByIdRef = useRef(projectStageById)
+  projectStageByIdRef.current = projectStageById
+  const stageProjects = useMemo(() => {
+    if (!effectiveStageId) return []
+    return projects.filter((p) => projectStageById.get(p.id)?.stageId === effectiveStageId)
+  }, [projects, projectStageById, effectiveStageId])
+
+  const uploaded =
+    hasActiveProject && effectiveStageId
+      ? snapshot?.shows?.find((s) => s.stageId === effectiveStageId && s.id === project.id)
+      : undefined
   const serverShow = !localPlayback?.playing && localProject !== projectKey ? uploaded : undefined
   const serverActive = !!serverShow && serverShow.status !== 'stopped'
   const serverPlaying = !!serverShow && serverShow.status === 'playing'
@@ -414,6 +507,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     deleteServer: boolean
     busy: boolean
   } | null>(null)
+  const deleteModalRef = useRef(deleteModal)
+  deleteModalRef.current = deleteModal
   const [draft, setDraft] = useState<CuePatch>(() => createDefaultDraftPatch())
   const [pyroDomain, setPyroDomain] = useState(false)
   const [pyroDraft, setPyroDraft] = useState<PyroDraft>(() => createPyroDraft())
@@ -448,7 +543,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   const [beatPercent, setBeatPercent] = useState(0)
   const [partialBeats, setPartialBeats] = useState<number[] | null>(null)
   const beatAbortRef = useRef<AbortController | null>(null)
-  const decodedAudioRef = useRef<{ mediaKey: string; buffer: AudioBuffer } | null>(null)
   const handleBeatAddShortcutRef = useRef<() => void>(() => {})
   const handleMarkerShortcutRef = useRef<(color: 'default' | 'alt') => void>(() => {})
   const handleJumpShortcutRef = useRef<(dir: -1 | 1) => void>(() => {})
@@ -520,6 +614,11 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   const lastTimecodeUpdatePerfRef = useRef(0)
   const lastScrubberValRef = useRef(-1)
   const playClockRef = useRef({ baseMs: 0, syncPerf: 0, playing: false })
+  const pendingSeekRef = useRef<{ targetMs: number; expiresPerf: number } | null>(null)
+  const lastServerShowKeyRef = useRef('')
+  const kfNodesRef = useRef<Array<{ el: HTMLElement; absMs: number; active: boolean }>>([])
+  const mirroredUdpRef = useRef(false)
+  const pendingScrubScrollModeRef = useRef<'center' | 'follow' | null>(null)
   const scrollerWidthRef = useRef(1200)
   const scrollLeftRef = useRef(0)
   const zoomRafRef = useRef<number | null>(null)
@@ -585,10 +684,9 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   } | null>(null)
 
   const availableFixtures = useMemo<ShowFixtureItem[]>(() => {
-    if (snapshot?.fixtures && snapshot.fixtures.length > 0) {
-      const list = effectiveStageId
-        ? snapshot.fixtures.filter((f) => f.stageId === effectiveStageId)
-        : snapshot.fixtures
+    if (!effectiveStageId) return []
+    if (connected && snapshot?.fixtures && snapshot.fixtures.length > 0) {
+      const list = snapshot.fixtures.filter((f) => f.stageId === effectiveStageId)
       return list.map((f) => ({
         id: f.id,
         name: f.name,
@@ -604,31 +702,34 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     }
     if (sceneDoc?.fixtures && sceneDoc.fixtures.length > 0) {
       const seqCounts = new Map<string, number>()
-      return sceneDoc.fixtures.map((f) => {
-        const key = `${f.stageId || ''}\0${f.kind}`
-        const seq = seqCounts.get(key) ?? 0
-        seqCounts.set(key, seq + 1)
-        return {
-          id: f.id,
-          name: f.name,
-          kind: f.kind,
-          group: f.group || '',
-          stageId: f.stageId || '',
-          seq,
-          x: f.worldX,
-          y: f.worldY,
-          z: f.worldZ,
-          state: f.initialState ?? makeBlackoutBaseState(),
-        }
-      })
+      return sceneDoc.fixtures
+        .filter((f) => (f.stageId || '').trim() === effectiveStageId)
+        .map((f) => {
+          const key = `${f.stageId || ''}\0${f.kind}`
+          const seq = seqCounts.get(key) ?? 0
+          seqCounts.set(key, seq + 1)
+          return {
+            id: f.id,
+            name: f.name,
+            kind: f.kind,
+            group: f.group || '',
+            stageId: f.stageId || '',
+            seq,
+            x: f.worldX,
+            y: f.worldY,
+            z: f.worldZ,
+            state: f.initialState ?? makeBlackoutBaseState(),
+          }
+        })
     }
     return []
-  }, [snapshot?.fixtures, effectiveStageId, sceneDoc?.fixtures])
+  }, [connected, snapshot?.fixtures, effectiveStageId, sceneDoc?.fixtures])
 
   const availableFixturesRef = useRef(availableFixtures)
   availableFixturesRef.current = availableFixtures
 
   const pyroTargets = useMemo<PyroTarget[]>(() => {
+    if (!effectiveStageId) return []
     const devices: PyroTarget[] = (snapshot?.pyroDevices ?? [])
       .filter((device) => device.stageId === effectiveStageId || !device.stageId)
       .map((device) => (device.stageId ? device : { ...device, unbound: true }))
@@ -651,11 +752,12 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   const previewTimeline = (proj: ShowProject, ms: number) => {
     const states = evaluateShowProjectAt(proj, ms, availableFixturesRef.current)
     const pyroCues = evaluatePyroCuesAt(proj, ms, pyroKindsRef.current)
-    const pyroActive = Object.fromEntries(
-      Object.entries(pyroCues)
-        .filter(([, cue]) => cue.active)
-        .map(([id]) => [id, true]),
-    )
+    const pyroActive: Record<string, boolean> = {}
+    for (const id in pyroCues) {
+      if (Object.prototype.hasOwnProperty.call(pyroCues, id) && pyroCues[id].active) {
+        pyroActive[id] = true
+      }
+    }
     liveFrameBus.publishLocalShowPreview(states, ms, false, pyroActive, pyroCues)
   }
 
@@ -692,11 +794,16 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       }
       return c
     })
-    return changed ? { ...base, clips: compactClips } : base
+    return {
+      ...base,
+      audio: undefined,
+      markers: undefined,
+      clips: changed ? compactClips : base.clips,
+    }
   }
 
   const handleUpload = async () => {
-    if (uploading || !connected || !effectiveStageId) return
+    if (uploading || !connected || !effectiveStageId || !hasActiveProjectRef.current) return
     setUploading(true)
     try {
       if (uploadedRef.current && uploadedRef.current.status === 'paused') {
@@ -735,17 +842,20 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       if (latest) {
         void ShowAPI.syncProject(buildLiveSyncPayload(latest)).catch(() => {})
       }
-    }, 32)
+    }, playingRef.current ? 120 : 350)
   }
 
   const showProject = (next: ShowProject) => {
     hasExplicitProjectRef.current = true
+    hasActiveProjectRef.current = true
+    setHasActiveProject(true)
     projectRef.current = next
     setProject(next)
     syncProjectLive(next)
   }
 
   const commitProject = (proj: ShowProject, manual = false) => {
+    if (!hasActiveProjectRef.current || !proj.id || proj.id === EMPTY_PROJECT_ID) return
     const next = {
       ...proj,
       stageId: proj.stageId || stageRef.current,
@@ -809,7 +919,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
 
   const pushHistory = () => {
     undoStackRef.current.push(cloneTimeline(projectRef.current))
-    if (undoStackRef.current.length > 60) {
+    if (undoStackRef.current.length > 40) {
       undoStackRef.current.shift()
     }
     redoStackRef.current.length = 0
@@ -881,20 +991,26 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }
 
   useEffect(() => {
-    if (!hasBridge()) return
+    if (!hasBridge()) {
+      setProjectsLoaded(true)
+      return
+    }
     let cancelled = false
     void ShowAPI.listProjects().then((items) => {
       if (cancelled) return
       const list = items ?? []
       setProjects((prev) => {
         const ids = new Set(prev.map((p) => p.id))
-        return [...prev, ...list.filter((p) => !ids.has(p.id))]
+        const merged = [...prev, ...list.filter((p) => !ids.has(p.id))]
+        merged.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+        return merged
       })
-      if (hasExplicitProjectRef.current) return
-      if (list.length) showProject(list[0])
-      else commitProject(projectRef.current)
+      setProjectsLoaded(true)
     }).catch((err) => {
-      if (!cancelled) onToast(err instanceof Error ? err.message : '工程读取失败')
+      if (!cancelled) {
+        onToast(err instanceof Error ? err.message : '工程读取失败')
+        setProjectsLoaded(true)
+      }
     })
     return () => { cancelled = true }
   }, [])
@@ -908,19 +1024,15 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     setPartialBeats(null)
     const key = project.audio?.mediaKey
     if (!key) {
-      decodedAudioRef.current = null
       setPeaks([])
       return
     }
     if (!hasBridge()) return
 
     let cancelled = false
-    const cached = decodedAudioRef.current
-    const decoded = cached?.mediaKey === key ? Promise.resolve(cached.buffer) : decodeAudio(key)
-    decoded
+    decodeAudio(key)
       .then((audioBuf) => {
         if (cancelled) return
-        decodedAudioRef.current = { mediaKey: key, buffer: audioBuf }
         const ch = audioBuf.getChannelData(0)
         const buckets = 260
         const step = Math.max(1, Math.floor(ch.length / buckets))
@@ -1015,10 +1127,16 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }, [peaks, project.durationMs, activeBeats, manualBeatSet, timelineMarkers])
 
   useEffect(() => {
-    if (!scrubbingRef.current && playback?.timeMs !== undefined && !serverMode) {
+    if (
+      !scrubbingRef.current &&
+      !scrubberDraggingRef.current &&
+      !playback?.playing &&
+      playback?.timeMs !== undefined &&
+      !serverMode
+    ) {
       setPlayheadMs(playback.timeMs)
     }
-  }, [playback?.timeMs, serverMode])
+  }, [playback?.playing, playback?.timeMs, serverMode])
 
   const syncViewRange = (nextScrollLeft: number, nextClientW?: number, force = false) => {
     scrollLeftRef.current = nextScrollLeft
@@ -1048,15 +1166,39 @@ export const ShowWorkspace = memo(function ShowWorkspace({
 
   const hasAnyKeyframesRef = useRef(false)
 
-  const syncActiveKeyframesDOM = (ms: number) => {
-    if (!hasAnyKeyframesRef.current) return
+  useEffect(() => {
+    if (!active || !hasAnyKeyframesRef.current) {
+      kfNodesRef.current = []
+      return
+    }
     const root = tracksScrollRef.current
-    if (!root) return
-    const nodes = root.querySelectorAll<HTMLElement>('.mk-kf-diamond')
-    for (let i = 0; i < nodes.length; i++) {
-      const el = nodes[i]
-      const absMs = Number(el.dataset.kfMs)
-      el.classList.toggle('active', Math.abs(absMs - ms) <= KEYFRAME_HIT_TOLERANCE_MS)
+    if (!root) {
+      kfNodesRef.current = []
+      return
+    }
+    const els = root.querySelectorAll<HTMLElement>('.mk-kf-diamond')
+    const cached: Array<{ el: HTMLElement; absMs: number; active: boolean }> = new Array(els.length)
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i]
+      cached[i] = {
+        el,
+        absMs: Number(el.dataset.kfMs),
+        active: el.classList.contains('active'),
+      }
+    }
+    kfNodesRef.current = cached
+  }, [project.clips, viewRange, pxPerSec, active])
+
+  const syncActiveKeyframesDOM = (ms: number) => {
+    const cached = kfNodesRef.current
+    if (cached.length === 0) return
+    for (let i = 0; i < cached.length; i++) {
+      const item = cached[i]
+      const nextActive = Math.abs(item.absMs - ms) <= KEYFRAME_HIT_TOLERANCE_MS
+      if (nextActive !== item.active) {
+        item.active = nextActive
+        item.el.classList.toggle('active', nextActive)
+      }
     }
   }
 
@@ -1081,7 +1223,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       if (timecodeRef.current) {
         const position = formatMs(clamped)
         const txt = `${position} / ${formatMs(maxMs)}`
-        if (txt !== lastTimecodeTextRef.current) {
+        if (forceMeta || txt !== lastTimecodeTextRef.current) {
           lastTimecodeTextRef.current = txt
           timecodeRef.current.textContent = txt
           if (waveFlagRef.current) {
@@ -1090,14 +1232,16 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           }
         }
       }
-      if (scrubberRef.current) {
+      if (scrubberRef.current && !scrubberDraggingRef.current) {
         const rounded = Math.round(clamped)
-        if (rounded !== lastScrubberValRef.current) {
+        if (forceMeta || rounded !== lastScrubberValRef.current) {
           lastScrubberValRef.current = rounded
           setRulerValue(scrubberRef.current, rounded)
         }
       }
-      syncActiveKeyframesDOM(clamped)
+      if (!scrubbingRef.current && !scrubberDraggingRef.current) {
+        syncActiveKeyframesDOM(clamped)
+      }
     }
   }
 
@@ -1106,24 +1250,33 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     if (!scroller) return
     const clientW = scrollerWidthRef.current > 0 ? scrollerWidthRef.current : scroller.clientWidth
     const visibleW = Math.max(80, clientW - 216)
+    const maxScroll = Math.max(0, scroller.scrollWidth - scroller.clientWidth)
     const px = (ms / 1000) * pxPerSecRef.current
     if (mode === 'center') {
-      const nextLeft = Math.max(0, px - visibleW * 0.4)
-      scroller.scrollLeft = nextLeft
-      syncViewRange(nextLeft)
+      const targetLeft = Math.max(0, Math.min(maxScroll, px - visibleW * 0.4))
+      if (Math.abs(targetLeft - scroller.scrollLeft) >= 1) {
+        scroller.scrollLeft = targetLeft
+        syncViewRange(targetLeft)
+      }
       return
     }
     const curLeft = scrollLeftRef.current
     const rightMargin = Math.min(80, visibleW * 0.15)
     const leftMargin = Math.min(48, visibleW * 0.1)
     if (px > curLeft + visibleW - rightMargin) {
-      const nextLeft = Math.max(0, px - visibleW * 0.25)
-      scroller.scrollLeft = nextLeft
-      syncViewRange(nextLeft)
+      if (curLeft >= maxScroll - 1) return
+      const targetLeft = Math.max(0, Math.min(maxScroll, px - visibleW * 0.25))
+      if (Math.abs(targetLeft - scroller.scrollLeft) >= 1) {
+        scroller.scrollLeft = targetLeft
+        syncViewRange(targetLeft)
+      }
     } else if (px < curLeft + leftMargin) {
-      const nextLeft = Math.max(0, px - leftMargin)
-      scroller.scrollLeft = nextLeft
-      syncViewRange(nextLeft)
+      if (curLeft <= 0) return
+      const targetLeft = Math.max(0, Math.min(maxScroll, px - leftMargin))
+      if (Math.abs(targetLeft - scroller.scrollLeft) >= 1) {
+        scroller.scrollLeft = targetLeft
+        syncViewRange(targetLeft)
+      }
     }
   }
 
@@ -1356,18 +1509,32 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }
 
   useEffect(() => {
-    applyPlayheadDOM(playheadMs, undefined, true)
+    if (!playingRef.current && !scrubbingRef.current && !scrubberDraggingRef.current) {
+      applyPlayheadDOM(playheadMs, undefined, true)
+    }
   }, [playheadMs])
 
   useLayoutEffect(() => {
     applyPlayheadDOM(playheadRef.current, undefined, true)
-  }, [pxPerSec, project.durationMs])
+  }, [pxPerSec, project.durationMs, serverShow?.durationMs, serverDirty, hasActiveProject])
 
   useEffect(() => {
     if (!active) return
     return liveFrameBus.subscribeShowTime((tMs, isPlaying, reset) => {
       if (serverRef.current) return
       const now = performance.now()
+      const ps = pendingSeekRef.current
+      if (ps) {
+        if (now < ps.expiresPerf) {
+          if (Math.abs(tMs - ps.targetMs) <= 400) {
+            pendingSeekRef.current = null
+          } else if (!reset) {
+            return
+          }
+        } else {
+          pendingSeekRef.current = null
+        }
+      }
       if (!isPlaying) {
         const wasPlaying = playClockRef.current.playing
         playClockRef.current = { baseMs: tMs, syncPerf: now, playing: false }
@@ -1378,14 +1545,15 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       }
       const cur = playClockRef.current
       const predicted = cur.playing ? cur.baseMs + (now - cur.syncPerf) : tMs
-      if (reset || !cur.playing || Math.abs(tMs - predicted) > 80) {
+      const drift = tMs - predicted
+      if (reset || !cur.playing || Math.abs(drift) > 300) {
         playClockRef.current = { baseMs: tMs, syncPerf: now, playing: true }
-        if (!scrubbingRef.current && !dragKeyframeRef.current) {
+        if (!scrubbingRef.current && !scrubberDraggingRef.current && !dragKeyframeRef.current) {
           applyPlayheadDOM(tMs, now, true)
         }
       } else {
         playClockRef.current = {
-          baseMs: predicted + (tMs - predicted) * 0.15,
+          baseMs: predicted + drift * 0.15,
           syncPerf: now,
           playing: true,
         }
@@ -1411,10 +1579,10 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       const maxMs = Math.max(10, durationMsRef.current)
       const rawMs = playClockRef.current.baseMs + (now - playClockRef.current.syncPerf)
       const clamped = Math.max(0, Math.min(maxMs, rawMs))
-      if (!scrubbingRef.current && !dragKeyframeRef.current) {
+      if (!scrubbingRef.current && !scrubberDraggingRef.current && !dragKeyframeRef.current) {
         const tMs =
-          Math.abs(clamped - playheadRef.current) < 80
-            ? Math.max(playheadRef.current, clamped)
+          clamped < playheadRef.current && playheadRef.current - clamped < 300
+            ? playheadRef.current
             : clamped
         applyPlayheadDOM(tMs, now)
         if (!dragClipRef.current && !marqueeRef.current && !stagingDragRef.current) {
@@ -1450,6 +1618,29 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     if (!playing && serverDirtyRef.current) return
     const time = serverShow.timeMs
     const now = performance.now()
+    const ps = pendingSeekRef.current
+    if (ps) {
+      if (now < ps.expiresPerf) {
+        if (Math.abs(time - ps.targetMs) <= 400) {
+          pendingSeekRef.current = null
+        } else {
+          return
+        }
+      } else {
+        pendingSeekRef.current = null
+      }
+    }
+    const showKey = `${serverShow.id}:${serverShow.status}`
+    const samePlayingSession = playing && playClockRef.current.playing && lastServerShowKeyRef.current === showKey
+    lastServerShowKeyRef.current = showKey
+    if (samePlayingSession) {
+      const predicted = playClockRef.current.baseMs + (now - playClockRef.current.syncPerf)
+      const drift = time - predicted
+      if (Math.abs(drift) <= 350) {
+        playClockRef.current = { baseMs: predicted + drift * 0.12, syncPerf: now, playing: true }
+        return
+      }
+    }
     playClockRef.current = { baseMs: time, syncPerf: now, playing }
     if (!playing) setPlayheadMs(time)
     applyPlayheadDOM(time, now, true)
@@ -1464,17 +1655,24 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     const maxMs = Math.max(10, durationMsRef.current)
     const clamped = Math.max(0, Math.min(maxMs, Math.round(ms / 10) * 10))
     if (immediate) {
+      if (activeScrubRafRef.current !== null) {
+        cancelAnimationFrame(activeScrubRafRef.current)
+        activeScrubRafRef.current = null
+      }
+      pendingScrubScrollModeRef.current = null
       playClockRef.current = {
         baseMs: clamped,
         syncPerf: performance.now(),
         playing: playingRef.current,
       }
-    }
-    applyPlayheadDOM(clamped, undefined, immediate)
-    if (scrollMode) {
-      scrollPlayheadIntoView(clamped, scrollMode)
-    }
-    if (immediate) {
+      pendingSeekRef.current = {
+        targetMs: clamped,
+        expiresPerf: performance.now() + 600,
+      }
+      applyPlayheadDOM(clamped, undefined, true)
+      if (scrollMode) {
+        scrollPlayheadIntoView(clamped, scrollMode)
+      }
       setPlayheadMs(clamped)
       setPreviewMode('timeline')
       const audio = audioRef.current
@@ -1485,10 +1683,30 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       if (remote && remote.status !== 'stopped' && (!serverDirtyRef.current || remote.status === 'playing')) {
         void sendServer('seek', { timeMs: Math.round(clamped) })
       } else if (hasBridge()) {
+        if (pendingLiveSyncProjRef.current) {
+          syncProjectLive(pendingLiveSyncProjRef.current, true)
+        }
         void ShowAPI.seek(clamped)
       }
-    } else if (!playingRef.current && previewModeRef.current === 'timeline') {
-      previewTimeline(projectRef.current, clamped)
+      return
+    }
+    applyPlayheadDOM(clamped, performance.now(), false)
+    if (scrollMode) {
+      pendingScrubScrollModeRef.current = scrollMode
+    }
+    if (activeScrubRafRef.current === null) {
+      activeScrubRafRef.current = requestAnimationFrame(() => {
+        activeScrubRafRef.current = null
+        const targetMs = lastScrubMsRef.current
+        const pendingScroll = pendingScrubScrollModeRef.current
+        pendingScrubScrollModeRef.current = null
+        if (pendingScroll) {
+          scrollPlayheadIntoView(targetMs, pendingScroll)
+        }
+        if (!playingRef.current && previewModeRef.current === 'timeline') {
+          previewTimeline(projectRef.current, targetMs)
+        }
+      })
     }
   }
 
@@ -2727,8 +2945,11 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     if (mirrorServer) {
       const udpLive = liveFrameBus.getUdpSnapshot().map.size > 0
       if (udpLive) {
+        if (mirroredUdpRef.current) return
+        mirroredUdpRef.current = true
         liveFrameBus.publishLocalShowPreview({}, serverShow.timeMs, serverShow.status === 'playing')
       } else {
+        mirroredUdpRef.current = false
         const states = Object.fromEntries((snapshot.fixtures ?? [])
           .filter((fixture) => fixture.stageId === serverShow.stageId && fixture.state?.effect)
           .map((fixture) => [fixture.id, fixture.state]))
@@ -2736,6 +2957,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       }
       return
     }
+    mirroredUdpRef.current = false
     if (!active || playback?.playing) return
     if (previewMode === 'staging' && showPyro) {
       const states = evaluateShowProjectAt(project, playheadMs, availableFixtures)
@@ -2891,6 +3113,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   useEffect(() => {
     if (!active) return
     const onSpaceCapture = (e: KeyboardEvent) => {
+      if (!hasActiveProjectRef.current || deleteModalRef.current || allProjectsOpenRef.current) return
       if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
       if (e.code !== 'Space' && e.key !== ' ') return
       if (isTextEntryElement(e.target) || isTextEntryElement(document.activeElement)) return
@@ -2917,6 +3140,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   useEffect(() => {
     if (!active) return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!hasActiveProjectRef.current || deleteModalRef.current || allProjectsOpenRef.current) return
       const mod = e.ctrlKey || e.metaKey
       const key = e.key.toLowerCase()
       if (mod && !e.shiftKey && !e.altKey && (key === 's' || e.code === 'KeyS')) {
@@ -3121,6 +3345,10 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }
 
   const handleStartDragToTrack = (e: React.MouseEvent, pyro?: PyroDraft) => {
+    if (!hasActiveProjectRef.current) {
+      onToast(stageRef.current ? '请先点击「新建工程」创建演出工程' : '请先绑定舞台')
+      return
+    }
     const ids = pyro?.targetIds ?? selectedIds
     if (ids.length === 0) return
     e.preventDefault()
@@ -3174,6 +3402,10 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     atMs: number,
     ghost: GhostTrackPos = 'none',
   ) => {
+    if (!hasActiveProjectRef.current) {
+      onToast(stageRef.current ? '请先点击「新建工程」创建演出工程' : '请先绑定舞台')
+      return
+    }
     if (!source.targetIds.length) return
     const p = projectRef.current
     const target = ghost === 'none' ? p.tracks.find((t) => t.kind === 'pyro' && t.id === trackId) : null
@@ -3207,6 +3439,10 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }
 
   const handleInsertAtPlayhead = (targetTrackId?: string, atMs?: number) => {
+    if (!hasActiveProjectRef.current) {
+      onToast(stageRef.current ? '请先点击「新建工程」创建演出工程' : '请先绑定舞台')
+      return
+    }
     const idsToUse = selectedIdsRef.current
     if (idsToUse.length === 0) return
     const insertMs = atMs !== undefined ? Math.round(atMs / 10) * 10 : Math.round(playheadRef.current / 10) * 10
@@ -3736,29 +3972,25 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     setPartialBeats(null)
 
     try {
-      let audioBuf =
-        decodedAudioRef.current?.mediaKey === curAudio.mediaKey ? decodedAudioRef.current.buffer : null
-      if (!audioBuf) {
-        const url = hasBridge() ? schemeUrl('showmedia', curAudio.mediaKey) : ''
-        if (!url) {
-          setBeatStatus('failed')
-          setPartialBeats(null)
-          onToast('音频读取失败')
-          return
-        }
-        const buf = await fetch(url).then((r) => r.arrayBuffer())
-        if (ctrl.signal.aborted) {
-          setBeatStatus('stopped')
-          setPartialBeats(null)
-          return
-        }
-        const ctx = new AudioContext()
-        try {
-          audioBuf = await ctx.decodeAudioData(buf)
-        } finally {
-          await ctx.close()
-        }
-        decodedAudioRef.current = { mediaKey: curAudio.mediaKey, buffer: audioBuf }
+      const url = hasBridge() ? schemeUrl('showmedia', curAudio.mediaKey) : ''
+      if (!url) {
+        setBeatStatus('failed')
+        setPartialBeats(null)
+        onToast('音频读取失败')
+        return
+      }
+      const buf = await fetch(url).then((r) => r.arrayBuffer())
+      if (ctrl.signal.aborted) {
+        setBeatStatus('stopped')
+        setPartialBeats(null)
+        return
+      }
+      let audioBuf: AudioBuffer
+      const ctx = new AudioContext()
+      try {
+        audioBuf = await ctx.decodeAudioData(buf)
+      } finally {
+        await ctx.close()
       }
 
       let latestPct = 0
@@ -4083,10 +4315,14 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   handleMarkerShortcutRef.current = (color) => handleToggleMarkerAtMs(playheadRef.current, color)
   handleJumpShortcutRef.current = (dir) => handleJumpMarker(dir)
 
-  const handleSave = () => commitProject(projectRef.current, true)
+  const handleSave = () => {
+    if (!hasActiveProjectRef.current) return
+    commitProject(projectRef.current, true)
+  }
   handleSaveRef.current = handleSave
 
   const startRenameProject = () => {
+    if (!hasActiveProjectRef.current) return
     setProjectNameDraft(projectRef.current.name)
     setRenamingProject(true)
   }
@@ -4139,7 +4375,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }
 
   const handleExportProject = async () => {
-    if (exportBusyRef.current) return
+    if (exportBusyRef.current || !hasActiveProjectRef.current) return
     if (!hasBridge()) {
       onToast('当前环境不支持导出')
       return
@@ -4160,19 +4396,30 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     }
   }
 
-  const applyImportedProject = async (imported: ShowProject, showToast = true) => {
-    const normalized: ShowProject = {
-      ...imported,
-      tracks: imported.tracks ?? [],
-      clips: imported.clips ?? [],
-      baseStates: imported.baseStates ?? {},
+  const stopLocalPlaybackForSwitch = () => {
+    if (audioRef.current) {
+      audioRef.current.pause()
+      audioRef.current.currentTime = 0
     }
-    if (audioRef.current && !audioRef.current.paused) audioRef.current.pause()
+    if (localPlaybackRef.current?.playing && hasBridge()) {
+      void ShowAPI.stop().catch(() => {})
+    }
+  }
+
+  const resetEditorTransientState = (clearAudio = false) => {
     beatAbortRef.current?.abort()
     beatAbortRef.current = null
     setBeatStatus('idle')
     setBeatPercent(0)
     setPartialBeats(null)
+    if (autoSyncTimerRef.current !== null) {
+      window.clearTimeout(autoSyncTimerRef.current)
+      autoSyncTimerRef.current = null
+    }
+    pendingLiveSyncProjRef.current = null
+    if (clearAudio) {
+      setPeaks([])
+    }
     setRenamingProject(false)
     setRenamingTrackId('')
     setLocalProject('')
@@ -4180,22 +4427,136 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     setPyroDomain(false)
     setPlayheadMs(0)
     applyPlayheadDOM(0, undefined, true)
-    setActiveTrackId(normalized.tracks[0]?.id ?? 'trk-fix-1')
-    showProject(normalized)
-    setProjects((prev) => [normalized, ...prev.filter((p) => p.id !== normalized.id)])
     setSelectedClipIds([])
     undoStackRef.current.length = 0
     redoStackRef.current.length = 0
     setHistoryMeta({ undo: 0, redo: 0 })
+  }
+
+  const enterEmptyState = () => {
+    stopLocalPlaybackForSwitch()
+    resetEditorTransientState(true)
+    liveFrameBus.publishLocalShowPreview({}, 0, false, {}, {})
+    hasActiveProjectRef.current = false
+    setHasActiveProject(false)
+    const placeholder = makeEmptyPlaceholderProject()
+    projectRef.current = placeholder
+    setProject(placeholder)
+  }
+
+  const activateProject = (next: ShowProject) => {
+    stopLocalPlaybackForSwitch()
+    resetEditorTransientState(false)
+    setActiveTrackId(next.tracks[0]?.id ?? 'trk-fix-1')
+    showProject(next)
+  }
+
+  const handleCreateProject = () => {
+    const targetStage = stageRef.current
+    if (!targetStage) {
+      onToast('请先绑定舞台')
+      return
+    }
+    stopLocalPlaybackForSwitch()
+    resetEditorTransientState(true)
+    const fresh = makeDefaultProject(targetStage, activeSceneName)
+    hasActiveProjectRef.current = true
+    setHasActiveProject(true)
+    setActiveTrackId(fresh.tracks[0]?.id ?? 'trk-fix-1')
+    commitProject(fresh)
+  }
+
+  useEffect(() => {
+    if (!projectsLoaded) return
+    if (!effectiveStageId) {
+      if (hasActiveProjectRef.current) {
+        enterEmptyState()
+      }
+      return
+    }
+    if (pendingOpenProjectId) {
+      const target = stageProjects.find((p) => p.id === pendingOpenProjectId)
+      if (target) {
+        setPendingOpenProjectId('')
+        if (!hasActiveProjectRef.current || projectRef.current.id !== target.id) {
+          activateProject(target)
+        }
+        return
+      }
+    }
+    if (hasActiveProjectRef.current) {
+      if (stageProjects.some((p) => p.id === projectRef.current.id)) {
+        return
+      }
+      if (stageProjects.length > 0) {
+        activateProject(stageProjects[0])
+      } else {
+        enterEmptyState()
+      }
+      return
+    }
+    if (stageProjects.length > 0) {
+      activateProject(stageProjects[0])
+    }
+  }, [projectsLoaded, effectiveStageId, stageProjects, pendingOpenProjectId])
+
+  const applyImportedProject = async (imported: ShowProject, showToast = true) => {
+    const normalized: ShowProject = {
+      ...imported,
+      tracks: imported.tracks ?? [],
+      clips: imported.clips ?? [],
+      baseStates: imported.baseStates ?? {},
+    }
+    setProjects((prev) => {
+      const next = [normalized, ...prev.filter((p) => p.id !== normalized.id)]
+      next.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      return next
+    })
+    const resolved = resolveProjectStage(normalized, stageIndexRef.current)
+    const curStage = stageRef.current
+
+    if (curStage && resolved.stageId === curStage) {
+      activateProject(normalized)
+      if (showToast) onToast(`已导入演出：${normalized.name}`)
+      return
+    }
+
+    if (connectedRef.current && resolved.stageId && resolved.onlineStage) {
+      setPendingOpenProjectId(normalized.id)
+      onStageIdChange(resolved.stageId)
+      const stLabel = formatStageDisplayName(resolved.stageId, resolved.stageName)
+      if (showToast) onToast(`已导入演出：${normalized.name}，已切换到舞台「${stLabel}」`)
+      return
+    }
+
+    if (!connectedRef.current && resolved.stageId) {
+      if (offlineStages.some((s) => s.id === resolved.stageId)) {
+        setPendingOpenProjectId(normalized.id)
+        setOfflineStageId(resolved.stageId)
+        const stLabel = formatStageDisplayName(resolved.stageId, resolved.stageName)
+        if (showToast) onToast(`已导入演出：${normalized.name}，已切换到舞台「${stLabel}」`)
+        return
+      }
+      const matchedScene =
+        scenes.find((s) => s.name === normalized.sceneName) ??
+        scenes.find((s) => s.stageIds?.includes(resolved.stageId))
+      if (matchedScene) {
+        setPendingOpenProjectId(normalized.id)
+        onSelectScene(matchedScene.name)
+        if (showToast) onToast(`已导入演出：${normalized.name}，已载入对应场馆「${matchedScene.name}」`)
+        return
+      }
+    }
+
     if (showToast) {
-      onToast(`已导入演出：${imported.name}`)
+      onToast(`已导入演出：${normalized.name}，该工程不属于当前舞台，可在「全部工程」查看或绑定对应舞台后编辑`)
     }
   }
 
   useEffect(() => {
     if (!importedProjectSignal || importedProjectSignal.seq === appliedImportSeqRef.current) return
     appliedImportSeqRef.current = importedProjectSignal.seq
-    void applyImportedProject(importedProjectSignal.project, false)
+    void applyImportedProject(importedProjectSignal.project, true)
   }, [importedProjectSignal])
 
   useEffect(() => {
@@ -4207,9 +4568,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       next.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
       return next
     })
-    const sameProject = projectRef.current.id === incoming.id
-    if (externalShowSignal.activate || sameProject) {
-      hasExplicitProjectRef.current = true
+    const sameProject = hasActiveProjectRef.current && projectRef.current.id === incoming.id
+    if (sameProject) {
       if (autoSyncTimerRef.current !== null) {
         window.clearTimeout(autoSyncTimerRef.current)
         autoSyncTimerRef.current = null
@@ -4217,60 +4577,48 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       pendingLiveSyncProjRef.current = null
       projectRef.current = incoming
       setProject(incoming)
-      if (!sameProject) {
-        setServerDirtyKey('')
-        setSelectedClipIds([])
-        undoStackRef.current.length = 0
-        redoStackRef.current.length = 0
-        setHistoryMeta({ undo: 0, redo: 0 })
-      } else {
-        if (uploadedRef.current && uploadedRef.current.id === incoming.id) {
-          setServerDirtyKey(projectKeyRef.current)
-        }
-        const validClipIds = new Set(incoming.clips.map((c) => c.id))
-        setSelectedClipIds((prev) => prev.filter((id) => validClipIds.has(id)))
+      if (uploadedRef.current && uploadedRef.current.id === incoming.id) {
+        setServerDirtyKey(projectKeyRef.current)
+      }
+      const validClipIds = new Set(incoming.clips.map((c) => c.id))
+      setSelectedClipIds((prev) => prev.filter((id) => validClipIds.has(id)))
+      return
+    }
+    if (externalShowSignal.activate) {
+      const resolved = resolveProjectStage(incoming, stageIndexRef.current)
+      if (stageRef.current && resolved.stageId === stageRef.current) {
+        activateProject(incoming)
+      } else if (connectedRef.current && resolved.stageId && resolved.onlineStage) {
+        setPendingOpenProjectId(incoming.id)
+        onStageIdChange(resolved.stageId)
       }
     }
   }, [externalShowSignal])
 
   const switchAwayFromDeletedProject = (deletedId: string, remaining: ShowProject[]) => {
     autosave.cancel(deletedId)
-    if (projectRef.current.id !== deletedId) return
-    beatAbortRef.current?.abort()
-    beatAbortRef.current = null
-    setBeatStatus('idle')
-    setBeatPercent(0)
-    setPartialBeats(null)
-    if (autoSyncTimerRef.current !== null) {
-      window.clearTimeout(autoSyncTimerRef.current)
-      autoSyncTimerRef.current = null
+    if (!hasActiveProjectRef.current || projectRef.current.id !== deletedId) return
+    const curStage = stageRef.current
+    const idx = stageIndexRef.current
+    const remainingForStage = curStage
+      ? remaining.filter((p) => resolveProjectStage(p, idx).stageId === curStage)
+      : []
+    if (remainingForStage.length > 0) {
+      activateProject(remainingForStage[0])
+    } else {
+      enterEmptyState()
     }
-    pendingLiveSyncProjRef.current = null
-    if (audioRef.current) {
-      audioRef.current.pause()
-      audioRef.current.currentTime = 0
-    }
-    decodedAudioRef.current = null
-    setPeaks([])
-    setRenamingProject(false)
-    setRenamingTrackId('')
-    setLocalProject('')
-    setServerDirtyKey('')
-    setPyroDomain(false)
-    setPlayheadMs(0)
-    applyPlayheadDOM(0, undefined, true)
-    setSelectedClipIds([])
-    undoStackRef.current.length = 0
-    redoStackRef.current.length = 0
-    setHistoryMeta({ undo: 0, redo: 0 })
-    const next = remaining[0] ?? makeDefaultProject(effectiveStageId, activeSceneName)
-    setActiveTrackId(next.tracks[0]?.id ?? 'trk-fix-1')
-    showProject(next)
   }
 
-  const openDeleteProjectModal = () => {
-    const cur = projectRef.current
-    const remote = uploadedRef.current && uploadedRef.current.id === cur.id ? uploadedRef.current : undefined
+  const openDeleteProjectModal = (targetProj?: ShowProject) => {
+    const cur = targetProj ?? (hasActiveProjectRef.current ? projectRef.current : null)
+    if (!cur || !cur.id || cur.id === EMPTY_PROJECT_ID) return
+    const resolved = resolveProjectStage(cur, stageIndexRef.current)
+    const remoteStageId = resolved.stageId || stageRef.current
+    const remote =
+      connected && remoteStageId
+        ? snapshot?.shows?.find((s) => s.stageId === remoteStageId && s.id === cur.id)
+        : undefined
     setDeleteModal({
       id: cur.id,
       name: cur.name || '未命名演出',
@@ -4288,8 +4636,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
     await autosave.cancel(target.id)
     try {
       if (target.deleteServer && target.hasServerShow && connected && hasBridge()) {
-        const remote = uploadedRef.current
-        if (remote && remote.id === target.id && remote.stageId === target.stageId && remote.status !== 'stopped') {
+        const remote = snapshot?.shows?.find((s) => s.id === target.id && s.stageId === target.stageId)
+        if (remote && remote.status !== 'stopped') {
           await ConsoleAPI.sendOp('show.stop', { stageId: target.stageId, id: target.id })
         }
         const res = await ConsoleAPI.sendOp('show.delete', { stageId: target.stageId, id: target.id })
@@ -4326,12 +4674,110 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }, [deleteModal])
 
   useEffect(() => {
+    if (!allProjectsOpen || deleteModal) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setAllProjectsOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [allProjectsOpen, deleteModal])
+
+  const groupedAllProjects = useMemo(() => {
+    type ProjectEntry = {
+      proj: ShowProject
+      resolved: ResolvedProjectStage
+      hasServerShow: boolean
+      offlineSceneName: string
+    }
+    const current: ProjectEntry[] = []
+    const otherOnline: ProjectEntry[] = []
+    const unknownOrOffline: ProjectEntry[] = []
+    const unassigned: ProjectEntry[] = []
+
+    for (const proj of projects) {
+      const resolved = projectStageById.get(proj.id) ?? {
+        stageId: '',
+        inferred: false,
+        stageName: '',
+        onlineStage: false,
+      }
+      const hasServerShow = Boolean(
+        connected &&
+          resolved.stageId &&
+          snapshot?.shows?.some((s) => s.stageId === resolved.stageId && s.id === proj.id),
+      )
+      const matchedScene = !connected && resolved.stageId
+        ? scenes.find((s) => s.name === proj.sceneName) ??
+          scenes.find((s) => s.stageIds?.includes(resolved.stageId))
+        : undefined
+      const entry: ProjectEntry = {
+        proj,
+        resolved,
+        hasServerShow,
+        offlineSceneName: matchedScene?.name ?? '',
+      }
+      if (effectiveStageId && resolved.stageId === effectiveStageId) {
+        current.push(entry)
+      } else if (connected && resolved.stageId && resolved.onlineStage) {
+        otherOnline.push(entry)
+      } else if (resolved.stageId) {
+        unknownOrOffline.push(entry)
+      } else {
+        unassigned.push(entry)
+      }
+    }
+
+    return [
+      { key: 'current', title: COPY.show.stageGroupCurrent, items: current },
+      { key: 'other', title: COPY.show.stageGroupOther, items: otherOnline },
+      { key: 'unknown', title: COPY.show.stageGroupUnknown, items: unknownOrOffline },
+      { key: 'unassigned', title: COPY.show.stageGroupUnassigned, items: unassigned },
+    ].filter((g) => g.items.length > 0)
+  }, [projects, projectStageById, effectiveStageId, connected, snapshot?.shows, scenes])
+
+  const handleOpenProjectFromModal = (
+    proj: ShowProject,
+    resolved: ResolvedProjectStage,
+    offlineSceneName: string,
+  ) => {
+    if (effectiveStageId && resolved.stageId === effectiveStageId) {
+      if (!hasActiveProjectRef.current || projectRef.current.id !== proj.id) {
+        activateProject(proj)
+      }
+      setAllProjectsOpen(false)
+      return
+    }
+    if (connected && resolved.stageId && resolved.onlineStage) {
+      setPendingOpenProjectId(proj.id)
+      onStageIdChange(resolved.stageId)
+      setAllProjectsOpen(false)
+      return
+    }
+    if (!connected && resolved.stageId) {
+      if (offlineStages.some((s) => s.id === resolved.stageId)) {
+        setPendingOpenProjectId(proj.id)
+        setOfflineStageId(resolved.stageId)
+        setAllProjectsOpen(false)
+        return
+      }
+      if (offlineSceneName) {
+        setPendingOpenProjectId(proj.id)
+        onSelectScene(offlineSceneName)
+        setAllProjectsOpen(false)
+      }
+    }
+  }
+
+  useEffect(() => {
     if (!deletedShowSignal || deletedShowSignal.seq === appliedDeletedSeqRef.current) return
     appliedDeletedSeqRef.current = deletedShowSignal.seq
     const deletedId = deletedShowSignal.id
     setProjects((prev) => {
       const remaining = prev.filter((p) => p.id !== deletedId)
-      if (projectRef.current.id === deletedId) {
+      if (hasActiveProjectRef.current && projectRef.current.id === deletedId) {
         queueMicrotask(() => switchAwayFromDeletedProject(deletedId, remaining))
       }
       return remaining
@@ -4353,7 +4799,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }
 
   const handleTogglePlay = async () => {
-    if (playBusyRef.current || !hasBridge()) return
+    if (playBusyRef.current || !hasBridge() || !hasActiveProjectRef.current) return
     setPreviewMode('timeline')
     const remote = serverRef.current
     if (remote) {
@@ -4418,6 +4864,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }
 
   const handleStop = () => {
+    if (!hasActiveProjectRef.current) return
     if (serverRef.current) {
       if (serverRef.current.status !== 'stopped') void sendServer('stop')
       return
@@ -4436,6 +4883,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
   }
 
   const handlePickAudio = async () => {
+    if (!hasActiveProjectRef.current) return
     const id = projectRef.current.id
     try {
       const meta = await ShowAPI.pickAudio()
@@ -4443,7 +4891,6 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       const buffer = await decodeAudio(meta.mediaKey)
       const current = projectRef.current
       if (id !== current.id) return
-      decodedAudioRef.current = { mediaKey: meta.mediaKey, buffer }
       const durationMs = Math.round(buffer.duration * 1000)
       pushHistory()
       commitProject({
@@ -4973,6 +5420,49 @@ export const ShowWorkspace = memo(function ShowWorkspace({
       {/* Project & Preview Mode Header */}
       <div className="mk-bar mk-show-toolbar">
         <div className="mk-toolbar-group">
+          {connected ? (
+            <select
+              className="mk-select mk-show-stage-select"
+              aria-label="当前绑定舞台"
+              title="当前绑定舞台"
+              value={effectiveStageId}
+              onChange={(e) => onStageIdChange(e.target.value)}
+            >
+              <option value="">{COPY.show.stageUnboundOption}</option>
+              {(snapshot?.stages ?? []).map((st) => (
+                <option key={st.id} value={st.id}>
+                  {st.name} ({st.fixtures})
+                </option>
+              ))}
+            </select>
+          ) : offlineStages.length > 1 ? (
+            <select
+              className="mk-select mk-show-stage-select"
+              aria-label="离线场馆舞台"
+              title="从当前 3D 场馆识别的舞台"
+              value={effectiveStageId}
+              onChange={(e) => setOfflineStageId(e.target.value)}
+            >
+              {offlineStages.map((st) => (
+                <option key={st.id} value={st.id}>
+                  离线 · {st.name} ({st.fixtureCount})
+                </option>
+              ))}
+            </select>
+          ) : offlineStages.length === 1 ? (
+            <span
+              className="mk-pill mk-show-stage-pill"
+              title={`离线场馆舞台：${offlineStages[0].name} (${offlineStages[0].id})`}
+            >
+              离线 · {offlineStages[0].name}
+            </span>
+          ) : (
+            <span className="mk-pill mk-show-stage-pill is-unbound" title="未绑定舞台且未载入含舞台的 3D 场馆">
+              {COPY.show.stageUnboundOption}
+            </span>
+          )}
+        </div>
+        <div className="mk-toolbar-group">
           {renamingProject ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               <input
@@ -5016,40 +5506,39 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             <>
               <select
                 className="mk-select"
-                value={project.id}
+                aria-label="当前舞台演出工程"
+                disabled={!effectiveStageId || stageProjects.length === 0}
+                value={hasActiveProject ? project.id : ''}
                 onChange={(e) => {
-                  const found = projects.find((p) => p.id === e.target.value)
+                  const found = stageProjects.find((p) => p.id === e.target.value)
                   if (found) {
-                    hasExplicitProjectRef.current = true
-                    beatAbortRef.current?.abort()
-                    beatAbortRef.current = null
-                    setBeatStatus('idle')
-                    setBeatPercent(0)
-                    setPartialBeats(null)
-                    setRenamingTrackId('')
-                    setServerDirtyKey('')
-                    showProject(found)
-                    setSelectedClipIds([])
-                    undoStackRef.current.length = 0
-                    redoStackRef.current.length = 0
-                    setHistoryMeta({ undo: 0, redo: 0 })
+                    activateProject(found)
                   }
                 }}
                 style={{ minWidth: 150 }}
               >
-                {!projects.some((p) => p.id === project.id) && (
-                  <option value={project.id}>{project.name}</option>
+                {!effectiveStageId ? (
+                  <option value="">{COPY.show.stageUnboundOption}</option>
+                ) : stageProjects.length === 0 ? (
+                  <option value="">当前舞台暂无工程</option>
+                ) : (
+                  <>
+                    {hasActiveProject && !stageProjects.some((p) => p.id === project.id) && (
+                      <option value={project.id}>{project.name}</option>
+                    )}
+                    {stageProjects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </>
                 )}
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
               </select>
               <button
                 type="button"
                 className="mk-btn sm"
                 title="重命名演出"
+                disabled={!hasActiveProject}
                 onClick={startRenameProject}
               >
                 <Pencil size={12} strokeWidth={1.5} />
@@ -5059,7 +5548,8 @@ export const ShowWorkspace = memo(function ShowWorkspace({
                 type="button"
                 className="mk-btn sm danger"
                 title="删除当前演出工程"
-                onClick={openDeleteProjectModal}
+                disabled={!hasActiveProject}
+                onClick={() => openDeleteProjectModal()}
               >
                 <Trash2 size={12} strokeWidth={1.5} />
                 {COPY.show.deleteProject}
@@ -5069,32 +5559,33 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           <button
             type="button"
             className="mk-btn sm"
-            onClick={() => {
-              hasExplicitProjectRef.current = true
-              beatAbortRef.current?.abort()
-              beatAbortRef.current = null
-              setBeatStatus('idle')
-              setBeatPercent(0)
-              setPartialBeats(null)
-              setRenamingProject(false)
-              setRenamingTrackId('')
-              setServerDirtyKey('')
-              const fresh = makeDefaultProject(effectiveStageId, activeSceneName)
-              commitProject(fresh)
-              setSelectedClipIds([])
-              undoStackRef.current.length = 0
-              redoStackRef.current.length = 0
-              setHistoryMeta({ undo: 0, redo: 0 })
-            }}
+            disabled={!effectiveStageId}
+            title={effectiveStageId ? '在当前舞台新建演出工程' : '请先绑定舞台'}
+            onClick={handleCreateProject}
           >
             <Plus size={13} strokeWidth={1.5} />
             {COPY.show.newProject}
+          </button>
+          <button
+            type="button"
+            className="mk-btn sm"
+            title="查看与清理本地全部演出工程（含其他舞台与未归属）"
+            onClick={() => setAllProjectsOpen(true)}
+          >
+            <Layers size={13} strokeWidth={1.5} />
+            {COPY.show.allProjects}
+            {projects.length > 0 && (
+              <span className="tabular" style={{ opacity: 0.72 }}>
+                {projects.length}
+              </span>
+            )}
           </button>
         </div>
         <div className="mk-toolbar-group">
           <button
             type="button"
             className={`mk-btn sm${saveState === 'failed' ? ' danger' : ''}`}
+            disabled={!hasActiveProject}
             onClick={handleSave}
             title={COPY.show.saveHint}
           >
@@ -5113,7 +5604,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           <button
             type="button"
             className="mk-btn sm"
-            disabled={exportBusy}
+            disabled={!hasActiveProject || exportBusy}
             onClick={() => void handleExportProject()}
           >
             <Download size={13} strokeWidth={1.5} />
@@ -5122,14 +5613,14 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           <button
             type="button"
             className="mk-btn sm"
-            disabled={!connected || !effectiveStageId || uploading || localPlayback?.playing || (!!uploaded && uploaded.status === 'playing')}
+            disabled={!hasActiveProject || !connected || !effectiveStageId || uploading || localPlayback?.playing || (!!uploaded && uploaded.status === 'playing')}
             title={!connected ? COPY.show.serverOffline : uploaded && uploaded.status === 'playing' ? COPY.show.stopFirst : COPY.show.uploadHint}
             onClick={() => void handleUpload()}
           >
             <Upload size={13} strokeWidth={1.5} />
             {uploading ? COPY.show.uploading : uploaded ? COPY.show.replace : COPY.show.upload}
           </button>
-          <button type="button" className="mk-btn sm" disabled={!bridgeAvailable} onClick={handlePickAudio}>
+          <button type="button" className="mk-btn sm" disabled={!bridgeAvailable || !hasActiveProject} onClick={handlePickAudio}>
             <FileAudio size={13} strokeWidth={1.5} />
             {COPY.show.importAudio}
           </button>
@@ -5138,7 +5629,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           <button
             type="button"
             className="mk-btn sm"
-            disabled={historyMeta.undo === 0}
+            disabled={!hasActiveProject || historyMeta.undo === 0}
             onClick={undo}
             title="撤销 (Ctrl+Z)"
           >
@@ -5147,7 +5638,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
           <button
             type="button"
             className="mk-btn sm"
-            disabled={historyMeta.redo === 0}
+            disabled={!hasActiveProject || historyMeta.redo === 0}
             onClick={redo}
             title="重做 (Ctrl+X)"
           >
@@ -5196,7 +5687,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             }}
             fixtures={availableFixtures}
             fixtureKinds={project.fixtureKinds}
-            players={snapshot?.players ?? []}
+            players={snapshot?.players ?? EMPTY_PLAYERS}
             selectedIds={selectedIds}
             onSelectedIdsChange={(ids) => {
               onSelectedIdsChange(ids)
@@ -5325,6 +5816,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             onReady={onViewportReady}
             sceneDoc={sceneDoc}
             scenes={scenes}
+            boundStageId={connected && effectiveStageId ? effectiveStageId : ''}
             activeSceneName={activeSceneName}
             onSelectScene={onSelectScene}
             snapshot={snapshot}
@@ -5336,7 +5828,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
               const ids = additive && showPyro && activePyro.deviceKind === targetKind(id) ? activePyro.targetIds : []
               selectPyro(ids.includes(id) ? ids.filter((other) => other !== id) : [...ids, id])
             }}
-            selectedIds={showPyro ? [] : selectedIds}
+            selectedIds={showPyro ? EMPTY_IDS : selectedIds}
             onSelectFixture={(id, additive) => {
               switchDomain(false)
               onSelectFixtureFrom3D(id, additive)
@@ -5364,6 +5856,44 @@ export const ShowWorkspace = memo(function ShowWorkspace({
 
       {/* Bottom Full-Width Multi-Track Timeline */}
       <div ref={lowerRef} className="mk-show-lower">
+        {!hasActiveProject && (
+          <div className="mk-show-empty-overlay">
+            <div className="mk-show-empty-card">
+              <div className="mk-show-empty-title">
+                {effectiveStageId ? COPY.show.stageEmptyTitle : COPY.show.stageUnboundTitle}
+              </div>
+              <p className="mk-show-empty-desc">
+                {effectiveStageId ? COPY.show.stageEmptyDesc : COPY.show.stageUnboundDesc}
+              </p>
+              <div className="mk-show-empty-actions">
+                {effectiveStageId ? (
+                  <>
+                    <button type="button" className="mk-btn primary" onClick={handleCreateProject}>
+                      <Plus size={14} strokeWidth={1.6} />
+                      {COPY.show.newProject}
+                    </button>
+                    <button type="button" className="mk-btn" onClick={() => void handleImportProject()}>
+                      <Upload size={14} strokeWidth={1.5} />
+                      {COPY.show.importProject}
+                    </button>
+                  </>
+                ) : (
+                  onOpenConnection && (
+                    <button type="button" className="mk-btn primary" onClick={onOpenConnection}>
+                      {COPY.show.goBindStage}
+                    </button>
+                  )
+                )}
+                {projects.length > 0 && (
+                  <button type="button" className="mk-btn" onClick={() => setAllProjectsOpen(true)}>
+                    <Layers size={14} strokeWidth={1.5} />
+                    {COPY.show.allProjects} ({projects.length})
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
         {/* Transport & Timecode */}
         <div className="mk-bar mk-transport">
           <button
@@ -5417,9 +5947,7 @@ export const ShowWorkspace = memo(function ShowWorkspace({
             </button>
           )}
 
-          <span ref={timecodeRef} className="mk-timecode tabular">
-            {formatMs(playheadMs)} / {formatMs(serverDirty ? project.durationMs : serverShow?.durationMs ?? project.durationMs)}
-          </span>
+          <span ref={timecodeRef} className="mk-timecode tabular" />
 
           <div className="mk-nudge-group" role="group" aria-label="现场同步微调">
             {([-100, -50, -10] as const).map((d) => (
@@ -5462,7 +5990,13 @@ export const ShowWorkspace = memo(function ShowWorkspace({
               scrubberDraggingRef.current = true
             }}
             onChange={(value) => seekToMs(value, false, 'center')}
+            onPointerUp={(e) => {
+              if (!scrubberDraggingRef.current) return
+              scrubberDraggingRef.current = false
+              seekToMs(Number(e.currentTarget.value), true, 'center')
+            }}
             onMouseUp={(e) => {
+              if (!scrubberDraggingRef.current) return
               scrubberDraggingRef.current = false
               seekToMs(Number(e.currentTarget.value), true, 'center')
             }}
@@ -6386,10 +6920,136 @@ export const ShowWorkspace = memo(function ShowWorkspace({
         </div>
       )}
 
+      {/* All Projects Manager Modal */}
+      {allProjectsOpen && (
+        <div
+          className="mk-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="mk-all-projects-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setAllProjectsOpen(false)
+          }}
+        >
+          <div className="mk-modal mk-modal-wide">
+            <div className="mk-modal-header">
+              <div className="mk-modal-header-left">
+                <h3 id="mk-all-projects-title" className="mk-modal-title">
+                  {COPY.show.allProjectsTitle}
+                </h3>
+                <span className="mk-pill tabular">{projects.length} 个工程</span>
+              </div>
+              <button
+                type="button"
+                className="mk-btn sm"
+                aria-label="关闭"
+                onClick={() => setAllProjectsOpen(false)}
+              >
+                <X size={14} strokeWidth={1.75} />
+              </button>
+            </div>
+            <div className="mk-all-projects-list">
+              {groupedAllProjects.length === 0 ? (
+                <div className="mk-all-projects-empty">{COPY.show.allProjectsEmpty}</div>
+              ) : (
+                groupedAllProjects.map((group) => (
+                  <div key={group.key} className="mk-all-projects-group">
+                    <div className="mk-all-projects-group-title">
+                      <span>{group.title}</span>
+                      <span className="tabular">{group.items.length}</span>
+                    </div>
+                    {group.items.map(({ proj, resolved, hasServerShow, offlineSceneName }) => {
+                      const isCurrent = hasActiveProject && project.id === proj.id
+                      const stageLabel = formatStageDisplayName(resolved.stageId, resolved.stageName)
+                      const canOpenCurrent = Boolean(effectiveStageId && resolved.stageId === effectiveStageId)
+                      const canSwitchOnline = Boolean(connected && resolved.stageId && resolved.onlineStage && !canOpenCurrent)
+                      const canSwitchOffline = Boolean(
+                        !connected &&
+                          resolved.stageId &&
+                          !canOpenCurrent &&
+                          (offlineStages.some((s) => s.id === resolved.stageId) || Boolean(offlineSceneName)),
+                      )
+                      const updatedText = proj.updatedAt
+                        ? new Date(proj.updatedAt).toLocaleString('zh-CN', {
+                            month: '2-digit',
+                            day: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            hour12: false,
+                          })
+                        : ''
+                      return (
+                        <div key={proj.id} className={`mk-project-row ${isCurrent ? 'active' : ''}`}>
+                          <div className="mk-project-row-info">
+                            <div className="mk-project-row-head">
+                              <span className="mk-project-row-name">{proj.name || '未命名演出'}</span>
+                              {isCurrent && <span className="mk-project-tag ok">当前</span>}
+                              {hasServerShow && <span className="mk-project-tag">已上传服务器</span>}
+                            </div>
+                            <div className="mk-project-row-meta tabular">
+                              <span>
+                                {stageLabel}
+                                {resolved.inferred ? '（自动识别）' : ''}
+                              </span>
+                              <span>·</span>
+                              <span>{proj.tracks?.length ?? 0} 轨 / {proj.clips?.length ?? 0} 切片</span>
+                              <span>·</span>
+                              <span>{formatMs(proj.durationMs || 0)}</span>
+                              {updatedText && (
+                                <>
+                                  <span>·</span>
+                                  <span>{updatedText}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <div className="mk-project-row-actions">
+                            {canOpenCurrent && (
+                              <button
+                                type="button"
+                                className="mk-btn sm"
+                                disabled={isCurrent}
+                                onClick={() => handleOpenProjectFromModal(proj, resolved, offlineSceneName)}
+                              >
+                                <FolderOpen size={12} strokeWidth={1.5} />
+                                {COPY.show.openProject}
+                              </button>
+                            )}
+                            {(canSwitchOnline || canSwitchOffline) && (
+                              <button
+                                type="button"
+                                className="mk-btn sm"
+                                onClick={() => handleOpenProjectFromModal(proj, resolved, offlineSceneName)}
+                              >
+                                <FolderOpen size={12} strokeWidth={1.5} />
+                                {COPY.show.switchAndOpen}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="mk-btn sm danger"
+                              title={`删除工程 ${proj.name}`}
+                              onClick={() => openDeleteProjectModal(proj)}
+                            >
+                              <Trash2 size={12} strokeWidth={1.5} />
+                              {COPY.show.deleteProject}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Delete Project Confirmation Modal */}
       {deleteModal && (
         <div
-          className="mk-modal-backdrop"
+          className="mk-modal-backdrop is-top"
           role="dialog"
           aria-modal="true"
           aria-labelledby="mk-delete-project-title"

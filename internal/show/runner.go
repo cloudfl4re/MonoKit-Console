@@ -858,6 +858,8 @@ func (r *Runner) loop(stopCh chan struct{}, gen uint64) {
 	defer ticker.Stop()
 
 	lastTimeBroadcast := time.Now()
+	var lastFrameEmit time.Time
+	pendingFrameChanges := make(map[string]protocol.LightingState)
 	for {
 		select {
 		case <-stopCh:
@@ -907,14 +909,29 @@ func (r *Runner) loop(stopCh chan struct{}, gen uint64) {
 			}
 			r.mu.Unlock()
 
+			for id, next := range changed {
+				pendingFrameChanges[id] = next
+			}
+
 			now := time.Now()
-			if len(changed) > 0 || finished || now.Sub(lastTimeBroadcast) >= 40*time.Millisecond {
+			hasPendingChanges := len(pendingFrameChanges) > 0
+			shouldEmitFrame := finished ||
+				len(stepInstant) > 0 ||
+				(hasPendingChanges && (lastFrameEmit.IsZero() || now.Sub(lastFrameEmit) >= 25*time.Millisecond)) ||
+				now.Sub(lastTimeBroadcast) >= 40*time.Millisecond
+			if shouldEmitFrame {
 				lastTimeBroadcast = now
+				lastFrameEmit = now
+				var frameChanges map[string]protocol.LightingState
+				if hasPendingChanges {
+					frameChanges = pendingFrameChanges
+					pendingFrameChanges = make(map[string]protocol.LightingState)
+				}
 				r.emitFrame(ShowFrameEvent{
 					Reset:      false,
 					Playing:    !finished,
 					TimeMs:     elapsed,
-					Changes:    changed,
+					Changes:    frameChanges,
 					PyroActive: EvaluatePyroActiveAt(p, elapsed),
 					PyroCues:   EvaluatePyroCuesAt(p, elapsed),
 				})

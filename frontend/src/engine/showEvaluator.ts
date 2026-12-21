@@ -782,34 +782,67 @@ export function evaluatePyroActiveAt(
   return active
 }
 
+interface FixtureEvalCache {
+  kindById: Map<string, string>
+  seqById: Map<string, number>
+  blackoutById: Map<string, LightingState>
+}
+
+const fixtureEvalCache = new WeakMap<ShowFixtureItem[], FixtureEvalCache>()
+const baseStatesBlackoutCache = new WeakMap<Record<string, LightingState>, Map<string, LightingState>>()
+const DEFAULT_BLACKOUT_STATE: LightingState = makeBlackoutBaseState()
+
+function getFixtureEvalCache(fixtures: ShowFixtureItem[]): FixtureEvalCache {
+  const cached = fixtureEvalCache.get(fixtures)
+  if (cached) return cached
+  const kindById = new Map<string, string>()
+  const seqById = new Map<string, number>()
+  const blackoutById = new Map<string, LightingState>()
+  for (let i = 0; i < fixtures.length; i++) {
+    const f = fixtures[i]
+    kindById.set(f.id, f.kind)
+    if (f.seq !== undefined) seqById.set(f.id, f.seq)
+    blackoutById.set(f.id, makeBlackoutBaseState(f.state))
+  }
+  const entry: FixtureEvalCache = { kindById, seqById, blackoutById }
+  fixtureEvalCache.set(fixtures, entry)
+  return entry
+}
+
+function getBaseStatesBlackout(baseStates: Record<string, LightingState>): Map<string, LightingState> {
+  const cached = baseStatesBlackoutCache.get(baseStates)
+  if (cached) return cached
+  const map = new Map<string, LightingState>()
+  for (const id in baseStates) {
+    if (!Object.prototype.hasOwnProperty.call(baseStates, id)) continue
+    map.set(id, makeBlackoutBaseState(baseStates[id]))
+  }
+  baseStatesBlackoutCache.set(baseStates, map)
+  return map
+}
+
 export function evaluateShowProjectAt(
   project: ShowProject,
   timeMs: number,
   fixtures: ShowFixtureItem[],
 ): Record<string, LightingState> {
   const index = getProjectEvalIndex(project)
+  const fxCache = getFixtureEvalCache(fixtures)
   const out: Record<string, LightingState> = {}
-  const kindById = new Map<string, string>()
-  const seqById = new Map<string, number>()
-  if (project.fixtureKinds) {
-    for (const [id, kind] of Object.entries(project.fixtureKinds)) {
-      kindById.set(id, kind)
-    }
-  }
-  for (let i = 0; i < fixtures.length; i++) {
-    const f = fixtures[i]
-    kindById.set(f.id, f.kind)
-    if (f.seq !== undefined) seqById.set(f.id, f.seq)
-    out[f.id] = makeBlackoutBaseState(f.state)
+  const projKinds = project.fixtureKinds
+
+  for (const [id, st] of fxCache.blackoutById) {
+    out[id] = st
   }
   if (project.baseStates) {
-    for (const [id, st] of Object.entries(project.baseStates)) {
-      if (!out[id]) out[id] = makeBlackoutBaseState(st)
+    const baseBlackout = getBaseStatesBlackout(project.baseStates)
+    for (const [id, st] of baseBlackout) {
+      if (!out[id]) out[id] = st
     }
   }
   for (let i = 0; i < index.extraTargetIds.length; i++) {
     const id = index.extraTargetIds[i]
-    if (!out[id]) out[id] = makeBlackoutBaseState()
+    if (!out[id]) out[id] = DEFAULT_BLACKOUT_STATE
   }
 
   const bIdx = Math.max(0, Math.min(index.buckets.length - 1, Math.floor(timeMs / 1000)))
@@ -825,13 +858,13 @@ export function evaluateShowProjectAt(
     const kfPatch = sortedKfs.length > 0 ? resolveKeyframePatch(sortedKfs, localMs, c.easing || 'easeInOut') : null
     for (let idx = 0; idx < targets.length; idx++) {
       const id = targets[idx]
-      const base = out[id] ?? makeBlackoutBaseState()
+      const base = out[id] ?? DEFAULT_BLACKOUT_STATE
       let next = applyCuePatch(base, c.startPatch, c.endPatch, rawT, c.easing)
       if (kfPatch) {
         next = applyResolvedPatch(next, kfPatch)
       }
-      const seq = seqById.get(id) ?? idx
-      const kind = kindById.get(id)
+      const seq = fxCache.seqById.get(id) ?? idx
+      const kind = fxCache.kindById.get(id) ?? projKinds?.[id]
       next.effect = {
         ...next.effect,
         delayTicks: staggerTicks > 0 ? seq * staggerTicks : 0,

@@ -64,6 +64,7 @@ export const ConsoleAPI = {
   disconnect: () => bridge().call<void>('Console.Disconnect'),
   getStatus: () => bridge().call<ConnectionStatus>('Console.GetStatus'),
   getSnapshot: () => bridge().call<Snapshot | null>('Console.GetSnapshot'),
+  getUdpSnapshot: () => bridge().call<UdpFramePayload | null>('Console.GetUdpSnapshot'),
   sendOp: (op: string, data: unknown) => bridge().call<CommandResult>('Console.SendOp', op, data),
   updateUdpScope: (stageId: string, dimension: string) =>
     bridge().call<void>('Console.UpdateUdpScope', stageId, dimension),

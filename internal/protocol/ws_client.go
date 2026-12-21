@@ -40,8 +40,9 @@ type WsClient struct {
 	callbacks   WsCallbacks
 	settingsDir string
 
-	mu        sync.Mutex
-	settings  ConnectionSettings
+	mu          sync.Mutex
+	settingsMu  sync.Mutex
+	settings    ConnectionSettings
 	status    ConnectionStatus
 	snapshot  *Snapshot
 	conn      *websocket.Conn
@@ -152,9 +153,7 @@ func (c *WsClient) snapshotDecodeLoop() {
 			c.snapshot = &snap
 			c.status.SnapshotRev = snap.Revision
 			c.status.LastSnapshotAt = time.Now().UnixMilli()
-			st := c.status
 			c.mu.Unlock()
-			c.enqueueStatus(st)
 			c.enqueueSnapshot(snap)
 		}
 	}
@@ -253,13 +252,9 @@ func (c *WsClient) loadSettings() {
 	}
 }
 
-func (c *WsClient) SaveSettings(s ConnectionSettings) error {
-	c.mu.Lock()
-	if s.Label == "" {
-		s.Label = "MonoKit-Desktop"
-	}
-	c.settings = s
-	c.mu.Unlock()
+func (c *WsClient) persistSettings(s ConnectionSettings) error {
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
 	if err := os.MkdirAll(c.settingsDir, 0o755); err != nil {
 		return err
 	}
@@ -270,6 +265,16 @@ func (c *WsClient) SaveSettings(s ConnectionSettings) error {
 	return os.WriteFile(c.settingsPath(), raw, 0o600)
 }
 
+func (c *WsClient) SaveSettings(s ConnectionSettings) error {
+	c.mu.Lock()
+	if s.Label == "" {
+		s.Label = "MonoKit-Desktop"
+	}
+	c.settings = s
+	c.mu.Unlock()
+	return c.persistSettings(s)
+}
+
 func (c *WsClient) Settings() ConnectionSettings {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -278,14 +283,36 @@ func (c *WsClient) Settings() ConnectionSettings {
 
 func (c *WsClient) Status() ConnectionStatus {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.status
+	st := c.status
+	udp := c.udp
+	c.mu.Unlock()
+	if udp != nil {
+		ext, rtt, lastSeen, serverTime := udp.UdpStats()
+		if lastSeen > 0 {
+			st.UdpExtended = ext
+			st.UdpRttMs = rtt
+			st.LastUdpAt = lastSeen
+			st.ServerTimeMs = serverTime
+		}
+	}
+	return st
 }
 
 func (c *WsClient) Snapshot() *Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.snapshot
+}
+
+func (c *WsClient) UdpSnapshot() *UdpFramePayload {
+	c.mu.Lock()
+	udp := c.udp
+	c.mu.Unlock()
+	if udp == nil {
+		return nil
+	}
+	snap := udp.Snapshot()
+	return &snap
 }
 
 func (c *WsClient) emitStatus() {
@@ -418,9 +445,10 @@ func (c *WsClient) runLoop(s ConnectionSettings, stopCh chan struct{}) {
 		c.emitStatus()
 
 		dialer := websocket.Dialer{
-			HandshakeTimeout: 8 * time.Second,
-			ReadBufferSize:   262144,
-			WriteBufferSize:  262144,
+			HandshakeTimeout:  8 * time.Second,
+			ReadBufferSize:    262144,
+			WriteBufferSize:   262144,
+			EnableCompression: true,
 			NetDialContext: (&net.Dialer{
 				Timeout:   8 * time.Second,
 				KeepAlive: 15 * time.Second,
@@ -719,18 +747,32 @@ func (c *WsClient) subscribeUdp(conn *websocket.Conn, parsedHost string) {
 			c.mu.Unlock()
 			return
 		}
-		if active {
+		changed := false
+		if active && c.status.UdpState != "active" {
 			c.status.UdpState = "active"
+			changed = true
 		}
-		c.status.UdpExtended = extended
-		c.status.UdpRttMs = rttMs
+		if c.status.UdpExtended != extended {
+			c.status.UdpExtended = extended
+			changed = true
+		}
+		if c.status.UdpRttMs != rttMs {
+			c.status.UdpRttMs = rttMs
+			changed = true
+		}
 		c.status.LastUdpAt = lastAt
 		if c.udp != nil {
-			c.status.ServerTimeMs = int64(c.udp.ServerTimeMs())
+			serverTime := int64(c.udp.ServerTimeMs())
+			if c.status.ServerTimeMs == 0 && serverTime > 0 {
+				changed = true
+			}
+			c.status.ServerTimeMs = serverTime
 		}
 		st := c.status
 		c.mu.Unlock()
-		c.enqueueStatus(st)
+		if changed {
+			c.enqueueStatus(st)
+		}
 	})
 	if err != nil {
 		c.mu.Lock()
@@ -762,17 +804,24 @@ func (c *WsClient) subscribeUdp(conn *websocket.Conn, parsedHost string) {
 
 func (c *WsClient) UpdateUdpSubscription(stageID, dimension string) {
 	c.mu.Lock()
+	stageChanged := c.settings.StageID != stageID
 	c.settings.StageID = stageID
 	c.settings.Dimension = dimension
+	s := c.settings
 	conn := c.conn
 	now := time.Now().UnixMilli()
-	if conn == nil || now-c.lastSubAt < 250 {
-		c.mu.Unlock()
+	shouldSub := conn != nil && now-c.lastSubAt >= 250
+	if shouldSub {
+		c.lastSubAt = now
+	}
+	c.mu.Unlock()
+
+	if stageChanged {
+		_ = c.persistSettings(s)
+	}
+	if !shouldSub {
 		return
 	}
-	c.lastSubAt = now
-	s := c.settings
-	c.mu.Unlock()
 
 	_, parsedHost, _ := normalizeWsURL(s.WsURL)
 	go c.subscribeUdp(conn, parsedHost)

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -75,8 +76,10 @@ func (s *Server) registerShowTools() {
 
 	s.registerTool(ToolDefinition{
 		Name:        "show_list_projects",
-		Description: "List all pre-compiled show projects in shows/ along with track/clip/audio/beat counts, compiled status, and current playback runner state.",
-		InputSchema: objectSchema(nil),
+		Description: "List pre-compiled show projects in shows/ along with track/clip/audio/beat counts, compiled status, and current playback runner state. Optionally filter by stageId.",
+		InputSchema: objectSchema(map[string]any{
+			"stageId": propString("Optional stage ID filter; when set, returns only projects belonging to this stage"),
+		}),
 	}, s.toolShowListProjects)
 
 	s.registerTool(ToolDefinition{
@@ -578,16 +581,28 @@ func (s *Server) hasCompiledFile(projectID string) bool {
 	return err == nil
 }
 
-func (s *Server) toolShowListProjects(_ json.RawMessage) CallToolResult {
+func (s *Server) toolShowListProjects(raw json.RawMessage) CallToolResult {
 	if s.deps.ShowStore == nil {
 		return errResult("show store is not initialized")
 	}
+	var args struct {
+		StageID string `json:"stageId"`
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := decodeArgs(raw, &args); err != nil {
+			return errResult("invalid arguments: %v", err)
+		}
+	}
+	filterStage := strings.TrimSpace(args.StageID)
 	list, err := s.deps.ShowStore.ListProjects()
 	if err != nil {
 		return errResult("failed to list show projects: %v", err)
 	}
 	summaries := make([]map[string]any, 0, len(list))
 	for _, p := range list {
+		if filterStage != "" && strings.TrimSpace(p.StageID) != filterStage {
+			continue
+		}
 		item := map[string]any{
 			"id":          p.ID,
 			"name":        p.Name,

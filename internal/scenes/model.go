@@ -109,7 +109,9 @@ type SceneSummary struct {
 	ModifiedAt   int64     `json:"modifiedAt"`
 	Origin       OriginPos `json:"origin"`
 	Size         Size3     `json:"size"`
-	BlockCount   int       `json:"blockCount"`
-	TrussCount   int       `json:"trussCount"`
-	FixtureCount int       `json:"fixtureCount"`
+	BlockCount   int               `json:"blockCount"`
+	TrussCount   int               `json:"trussCount"`
+	FixtureCount int               `json:"fixtureCount"`
+	StageIDs     []string          `json:"stageIds,omitempty"`
+	StageNames   map[string]string `json:"stageNames,omitempty"`
 }

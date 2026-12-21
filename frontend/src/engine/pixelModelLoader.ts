@@ -18,32 +18,37 @@ interface RawPixelModel {
   }
 }
 
-export interface PanelHaloUniforms {
-  [uniform: string]: THREE.IUniform
-  uColor: { value: THREE.Color }
-  uPower: { value: number }
-  uHalfSize: { value: THREE.Vector2 }
-  uHaloPad: { value: number }
+export interface PanelHaloSpec {
+  localMatrix: THREE.Matrix4
+  halfW: number
+  halfH: number
+  haloPad: number
 }
 
-export interface FixtureRig {
-  root: THREE.Group
-  panPivot: THREE.Group | null
-  headPivot: THREE.Group | null
+export interface FixtureModelTemplate {
+  renderKind: string
+  templateKey: string
+  fixed: boolean
+  isPanel: boolean
+  selectable: boolean
   pivot: [number, number, number]
   neutralTilt: number
-  fixed: boolean
-  emissionMaterials: THREE.MeshBasicMaterial[]
-  lensMaterials: THREE.MeshLambertMaterial[]
-  emissionMeshes: THREE.Mesh[]
-  lensMeshes: THREE.Mesh[]
-  panelHaloMesh: THREE.Mesh | null
-  panelHaloUniforms: PanelHaloUniforms | null
-  selectBoxes: THREE.Mesh[]
+  texture: THREE.Texture
+  mergedBodyGeo: THREE.BufferGeometry | null
+  mergedLensGeo: THREE.BufferGeometry | null
+  mergedEmissionGeo: THREE.BufferGeometry | null
+  panelHalo: PanelHaloSpec | null
+  baseBodyGeo: THREE.BufferGeometry | null
+  panBodyGeo: THREE.BufferGeometry | null
+  headBodyGeo: THREE.BufferGeometry | null
+  headLensGeo: THREE.BufferGeometry | null
+  headEmissionGeo: THREE.BufferGeometry | null
+  localPickBox: THREE.Box3
 }
 
 const MODEL_CACHE = new Map<string, Promise<RawPixelModel>>()
 const TEXTURE_CACHE = new Map<string, Promise<THREE.Texture>>()
+const TEMPLATE_CACHE = new Map<string, Promise<FixtureModelTemplate>>()
 let OPTICS_PROMISE: Promise<Record<string, OpticsSpec>> | null = null
 
 export function loadOpticsMap(): Promise<Record<string, OpticsSpec>> {
@@ -127,61 +132,6 @@ function buildQuadGeometry(flat: number[]): THREE.BufferGeometry | null {
   geom.computeBoundingSphere()
   return geom
 }
-
-const PANEL_HALO_VERT = /* glsl */ `
-varying vec2 vUv;
-varying vec3 vViewPos;
-varying vec3 vViewNormal;
-
-void main() {
-  vUv = uv;
-  vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-  vViewPos = mvPos.xyz;
-  vViewNormal = normalize(normalMatrix * vec3(0.0, 0.0, 1.0));
-  gl_Position = projectionMatrix * mvPos;
-}
-`
-
-const PANEL_HALO_FRAG = /* glsl */ `
-uniform vec3 uColor;
-uniform float uPower;
-uniform vec2 uHalfSize;
-uniform float uHaloPad;
-
-varying vec2 vUv;
-varying vec3 vViewPos;
-varying vec3 vViewNormal;
-
-void main() {
-  float viewLen = length(vViewPos);
-  if (viewLen <= 1e-4) discard;
-  float facingDot = dot(normalize(vViewNormal), normalize(-vViewPos));
-  float frontVis = smoothstep(0.02, 0.28, facingDot);
-  if (frontVis <= 0.005) discard;
-
-  vec2 localCoord = (vUv * 2.0 - 1.0) * (uHalfSize + vec2(uHaloPad));
-  vec2 q = abs(localCoord) - uHalfSize;
-  float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
-  float outside = max(d, 0.0);
-  if (outside >= uHaloPad) discard;
-
-  float inner = exp(-outside * 7.5);
-  float outer = exp(-outside * 3.0) * 0.36;
-  float edgeMask = 1.0 - smoothstep(uHaloPad * 0.52, uHaloPad, outside);
-  float interiorSoft = mix(0.52, 1.0, smoothstep(-0.04, 0.02, d));
-  float glow = (inner * 0.68 + outer) * edgeMask * interiorSoft;
-  if (glow <= 0.001) discard;
-
-  float power = clamp(uPower, 0.0, 1.0) * frontVis;
-  float rimHot = smoothstep(0.50, 1.0, power) * exp(-outside * 14.0) * 0.28;
-  vec3 haloRgb = mix(uColor, vec3(1.0), rimHot);
-  float nearFade = smoothstep(0.10, 0.50, viewLen);
-  float intensity = power * glow * nearFade * 0.72;
-  if (intensity <= 0.001) discard;
-
-  gl_FragColor = vec4(haloRgb * intensity, intensity);
-}
-`
 
 function bracketRotationDegrees(kind: string, mount: string): number {
   if (mount === 'floor') return 0
@@ -271,74 +221,224 @@ function measurePanelBounds(emission: number[]): {
   }
 }
 
-function attachPartMeshes(
-  parent: THREE.Object3D,
-  part: RawPart | undefined,
-  tex: THREE.Texture,
-  bodyMat: THREE.MeshLambertMaterial,
-  emissionMaterials: THREE.MeshBasicMaterial[],
-  lensMaterials: THREE.MeshLambertMaterial[],
-  emissionMeshes: THREE.Mesh[],
-  lensMeshes: THREE.Mesh[],
-  selectBoxes: THREE.Mesh[],
-  selectable: boolean,
-  isPanel: boolean,
-) {
-  if (!part) return
-  const bodyGeo = buildQuadGeometry(part.body)
-  if (bodyGeo) {
-    const m = new THREE.Mesh(bodyGeo, bodyMat)
-    parent.add(m)
-    if (selectable) selectBoxes.push(m)
+function mergeFlatQuads(arrays: (number[] | undefined)[]): number[] {
+  let total = 0
+  for (let i = 0; i < arrays.length; i++) {
+    const arr = arrays[i]
+    if (arr && arr.length >= 32) total += arr.length
   }
-  if (part.lens && part.lens.length >= 32) {
-    const lensGeo = buildQuadGeometry(part.lens)
-    if (lensGeo) {
-      const lMat = new THREE.MeshLambertMaterial({
-        map: tex,
-        color: new THREE.Color(0x55595d),
-        side: THREE.DoubleSide,
-      })
-      lensMaterials.push(lMat)
-      const lm = new THREE.Mesh(lensGeo, lMat)
-      lensMeshes.push(lm)
-      parent.add(lm)
+  if (total === 0) return []
+  const out = new Array<number>(total)
+  let offset = 0
+  for (let i = 0; i < arrays.length; i++) {
+    const arr = arrays[i]
+    if (!arr || arr.length < 32) continue
+    for (let j = 0; j < arr.length; j++) {
+      out[offset++] = arr[j]
     }
   }
-  if (part.emission && part.emission.length >= 32) {
-    const emGeo = buildQuadGeometry(part.emission)
-    if (emGeo) {
-      const eMat = new THREE.MeshBasicMaterial(
-        isPanel
-          ? {
-              color: new THREE.Color(0xffffff),
-              transparent: true,
-              opacity: 0,
-              depthWrite: false,
-              side: THREE.DoubleSide,
-              polygonOffset: true,
-              polygonOffsetFactor: -1,
-              polygonOffsetUnits: -1,
-            }
-          : {
-              map: tex,
-              color: new THREE.Color(0xffffff),
-              transparent: true,
-              opacity: 0,
-              depthWrite: false,
-              side: THREE.DoubleSide,
-            },
-      )
-      emissionMaterials.push(eMat)
-      const em = new THREE.Mesh(emGeo, eMat)
-      em.visible = false
-      emissionMeshes.push(em)
-      parent.add(em)
-    }
+  return out
+}
+
+function expandBoxWithGeo(box: THREE.Box3, geo: THREE.BufferGeometry | null) {
+  if (!geo) return
+  if (!geo.boundingBox) geo.computeBoundingBox()
+  if (geo.boundingBox && !geo.boundingBox.isEmpty()) {
+    box.union(geo.boundingBox)
   }
 }
 
-export async function createPlacementNode(
+function finalizeLocalPickBox(box: THREE.Box3): THREE.Box3 {
+  if (box.isEmpty()) {
+    box.set(new THREE.Vector3(-0.25, 0, -0.25), new THREE.Vector3(0.25, 0.5, 0.25))
+    return box
+  }
+  const minSpan = 0.24
+  const dx = box.max.x - box.min.x
+  if (dx < minSpan) {
+    const pad = (minSpan - dx) * 0.5
+    box.min.x -= pad
+    box.max.x += pad
+  }
+  const dy = box.max.y - box.min.y
+  if (dy < minSpan) {
+    const pad = (minSpan - dy) * 0.5
+    box.min.y -= pad
+    box.max.y += pad
+  }
+  const dz = box.max.z - box.min.z
+  if (dz < minSpan) {
+    const pad = (minSpan - dz) * 0.5
+    box.min.z -= pad
+    box.max.z += pad
+  }
+  return box
+}
+
+export function getFixtureTemplateKey(
+  kind: string,
+  facing: string,
+  mount: string,
+): { renderKind: string; templateKey: string } {
+  const renderKind =
+    kind === 'truss' && (facing === 'up' || facing === 'down') ? 'truss_vertical' : kind
+  const articulated = renderKind === 'profile' || renderKind === 'follow'
+  if (articulated) {
+    return { renderKind, templateKey: renderKind }
+  }
+  const bracketAngle = bracketRotationDegrees(renderKind, mount)
+  return { renderKind, templateKey: `${renderKind}:${bracketAngle}` }
+}
+
+export function loadFixtureTemplate(
+  kind: string,
+  facing: string,
+  mount: string,
+): Promise<FixtureModelTemplate> {
+  const { renderKind, templateKey } = getFixtureTemplateKey(kind, facing, mount)
+  const cached = TEMPLATE_CACHE.get(templateKey)
+  if (cached) return cached
+
+  const p = Promise.all([loadRawModel(renderKind), loadFixtureTexture(renderKind)]).then(
+    ([raw, texture]): FixtureModelTemplate => {
+      const articulated = renderKind === 'profile' || renderKind === 'follow'
+      const fixed = !articulated
+      const isPanel = renderKind === 'q7' || renderKind === 'line'
+      const selectable = !renderKind.startsWith('truss')
+      const pivot: [number, number, number] = raw.pivot || [0, 0.5, 0]
+      const neutralTilt = raw.neutralTilt ?? 0
+      const localPickBox = new THREE.Box3()
+
+      if (fixed) {
+        const bracketAngle = bracketRotationDegrees(renderKind, mount)
+        const baseBody = raw.parts.base?.body
+          ? rotateXVertices(raw.parts.base.body, pivot, bracketAngle)
+          : undefined
+        const panBody = raw.parts.pan?.body
+          ? rotateXVertices(raw.parts.pan.body, pivot, bracketAngle)
+          : undefined
+        const headBody = raw.parts.head?.body
+          ? rotateXVertices(raw.parts.head.body, pivot, neutralTilt)
+          : undefined
+        const headLens = raw.parts.head?.lens
+          ? rotateXVertices(raw.parts.head.lens, pivot, neutralTilt)
+          : undefined
+        const headEmission = raw.parts.head?.emission
+          ? rotateXVertices(raw.parts.head.emission, pivot, neutralTilt)
+          : undefined
+
+        const mergedBodyGeo = buildQuadGeometry(mergeFlatQuads([baseBody, panBody, headBody]))
+        const mergedLensGeo = buildQuadGeometry(
+          mergeFlatQuads([raw.parts.base?.lens, raw.parts.pan?.lens, headLens]),
+        )
+        const mergedEmission = mergeFlatQuads([
+          raw.parts.base?.emission,
+          raw.parts.pan?.emission,
+          headEmission,
+        ])
+        const mergedEmissionGeo = buildQuadGeometry(mergedEmission)
+
+        let panelHalo: PanelHaloSpec | null = null
+        if (isPanel && mergedEmission.length >= 32) {
+          const pb = measurePanelBounds(mergedEmission)
+          const haloPad = renderKind === 'q7' ? 0.56 : 0.46
+          const pos = new THREE.Vector3(
+            pb.cx + pb.nx * 0.016,
+            pb.cy + pb.ny * 0.016,
+            pb.cz + pb.nz * 0.016,
+          )
+          const quat = new THREE.Quaternion()
+          if (pb.nz < -0.999 && Math.abs(pb.nx) < 1e-3 && Math.abs(pb.ny) < 1e-3) {
+            quat.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI)
+          } else {
+            quat.setFromUnitVectors(
+              new THREE.Vector3(0, 0, 1),
+              new THREE.Vector3(pb.nx, pb.ny, pb.nz),
+            )
+          }
+          const scale = new THREE.Vector3(2 * (pb.halfW + haloPad), 2 * (pb.halfH + haloPad), 1)
+          const localMatrix = new THREE.Matrix4().compose(pos, quat, scale)
+          panelHalo = { localMatrix, halfW: pb.halfW, halfH: pb.halfH, haloPad }
+        }
+
+        expandBoxWithGeo(localPickBox, mergedBodyGeo)
+        expandBoxWithGeo(localPickBox, mergedLensGeo)
+        finalizeLocalPickBox(localPickBox)
+
+        return {
+          renderKind,
+          templateKey,
+          fixed: true,
+          isPanel,
+          selectable,
+          pivot,
+          neutralTilt,
+          texture,
+          mergedBodyGeo,
+          mergedLensGeo,
+          mergedEmissionGeo,
+          panelHalo,
+          baseBodyGeo: null,
+          panBodyGeo: null,
+          headBodyGeo: null,
+          headLensGeo: null,
+          headEmissionGeo: null,
+          localPickBox,
+        }
+      }
+
+      const baseBodyGeo = raw.parts.base ? buildQuadGeometry(raw.parts.base.body) : null
+      const panBodyGeo = raw.parts.pan ? buildQuadGeometry(raw.parts.pan.body) : null
+      const headBodyGeo = raw.parts.head ? buildQuadGeometry(raw.parts.head.body) : null
+      const headLensGeo =
+        raw.parts.head?.lens && raw.parts.head.lens.length >= 32
+          ? buildQuadGeometry(raw.parts.head.lens)
+          : null
+      const headEmissionGeo =
+        raw.parts.head?.emission && raw.parts.head.emission.length >= 32
+          ? buildQuadGeometry(raw.parts.head.emission)
+          : null
+
+      expandBoxWithGeo(localPickBox, baseBodyGeo)
+      expandBoxWithGeo(localPickBox, panBodyGeo)
+      expandBoxWithGeo(localPickBox, headBodyGeo)
+      expandBoxWithGeo(localPickBox, headLensGeo)
+      finalizeLocalPickBox(localPickBox)
+
+      return {
+        renderKind,
+        templateKey,
+        fixed: false,
+        isPanel: false,
+        selectable,
+        pivot,
+        neutralTilt,
+        texture,
+        mergedBodyGeo: null,
+        mergedLensGeo: null,
+        mergedEmissionGeo: null,
+        panelHalo: null,
+        baseBodyGeo,
+        panBodyGeo,
+        headBodyGeo,
+        headLensGeo,
+        headEmissionGeo,
+        localPickBox,
+      }
+    },
+  )
+
+  TEMPLATE_CACHE.set(templateKey, p)
+  return p
+}
+
+const SCRATCH_M1 = new THREE.Matrix4()
+const SCRATCH_M2 = new THREE.Matrix4()
+const SCRATCH_M3 = new THREE.Matrix4()
+const SCRATCH_M4 = new THREE.Matrix4()
+const DEG = Math.PI / 180
+
+export function computePlacementLeafMatrix(
   kind: string,
   facing: string,
   mount: string,
@@ -347,316 +447,126 @@ export async function createPlacementNode(
   bx: number,
   by: number,
   bz: number,
-  fixtureId?: string,
-): Promise<FixtureRig> {
+  out: THREE.Matrix4,
+): THREE.Matrix4 {
   const renderKind =
     kind === 'truss' && (facing === 'up' || facing === 'down') ? 'truss_vertical' : kind
 
-  const [raw, tex] = await Promise.all([loadRawModel(renderKind), loadFixtureTexture(renderKind)])
-
-  const root = new THREE.Group()
-  const modelMount = new THREE.Group()
-  root.add(modelMount)
-
-  const DEG = Math.PI / 180
   if (renderKind === 'truss_vertical') {
-    root.position.set(bx + 0.5, by + (facing === 'down' ? -3.0 : 0.0), bz + 0.5)
-  } else if (renderKind === 'truss') {
-    root.position.set(bx + 0.5, by, bz + 0.5)
-    root.rotation.y = facingBlockYawDegrees(facing) * DEG
-  } else if (renderKind === 'truss_1' || renderKind === 'truss_2' || renderKind === 'truss_3') {
+    return out.makeTranslation(bx + 0.5, by + (facing === 'down' ? -3.0 : 0.0), bz + 0.5)
+  }
+
+  if (renderKind === 'truss') {
+    out.makeTranslation(bx + 0.5, by, bz + 0.5)
+    SCRATCH_M1.makeRotationY(facingBlockYawDegrees(facing) * DEG)
+    return out.multiply(SCRATCH_M1)
+  }
+
+  if (renderKind === 'truss_1' || renderKind === 'truss_2' || renderKind === 'truss_3') {
     const len = renderKind === 'truss_1' ? 1 : renderKind === 'truss_2' ? 2 : 3
     if (facing === 'up' || facing === 'down') {
-      root.position.set(bx + 0.5, by + (facing === 'down' ? 0.5 - (len - 1) : 0.5), bz + 0.5)
-      modelMount.rotation.z = 90 * DEG
-      const shift = new THREE.Group()
-      shift.position.set(0, -0.5, 0)
-      modelMount.add(shift)
-    } else {
-      root.position.set(bx + 0.5, by, bz + 0.5)
-      root.rotation.y = facingBlockYawDegrees(facing) * DEG
+      out.makeTranslation(bx + 0.5, by + (facing === 'down' ? 0.5 - (len - 1) : 0.5), bz + 0.5)
+      SCRATCH_M1.makeRotationZ(90 * DEG)
+      SCRATCH_M2.makeTranslation(0, -0.5, 0)
+      return out.multiply(SCRATCH_M1).multiply(SCRATCH_M2)
     }
-  } else if (renderKind === 'truss_corner') {
-    root.position.set(bx + 0.5, by, bz + 0.5)
-    root.rotation.y = facingBlockYawDegrees(facing) * DEG
+    out.makeTranslation(bx + 0.5, by, bz + 0.5)
+    SCRATCH_M1.makeRotationY(facingBlockYawDegrees(facing) * DEG)
+    return out.multiply(SCRATCH_M1)
+  }
+
+  if (renderKind === 'truss_corner') {
+    out.makeTranslation(bx + 0.5, by, bz + 0.5)
+    SCRATCH_M1.makeRotationY(facingBlockYawDegrees(facing) * DEG)
+    out.multiply(SCRATCH_M1)
     if (mount === 'ceiling') {
-      modelMount.position.set(0, 1.0, 0)
-      modelMount.rotation.z = 180 * DEG
-    } else if (mount === 'wall') {
-      modelMount.position.set(0, 0.5, 0)
-      modelMount.rotation.z = -90 * DEG
-      const unshift = new THREE.Group()
-      unshift.position.set(0, -0.5, 0)
-      modelMount.add(unshift)
+      SCRATCH_M2.makeTranslation(0, 1.0, 0)
+      SCRATCH_M3.makeRotationZ(180 * DEG)
+      return out.multiply(SCRATCH_M2).multiply(SCRATCH_M3)
     }
-  } else {
-    root.position.set(bx + 0.5, by, bz + 0.5)
-    root.rotation.y = facingBlockYawDegrees(facing) * DEG
-    if (renderKind === 'profile' || renderKind === 'follow') {
-      if (mount === 'wall') {
-        modelMount.position.set(0, 0.5, 0.5)
-        modelMount.rotation.x = -90 * DEG
-      } else if (mount === 'ceiling') {
-        modelMount.position.set(0, 1.0, 0)
-        modelMount.rotation.z = 180 * DEG
-      }
-    } else if (renderKind === 'laser') {
-      if (mount === 'wall') {
-        modelMount.position.set(0, PLACEMENT.LASER_WALL_DY, PLACEMENT.LASER_WALL_DZ)
-      } else if (mount === 'ceiling') {
-        modelMount.position.set(0, PLACEMENT.LASER_CEILING_DY, 0)
-      }
-    } else if (renderKind === 'q7') {
-      const dz = mount === 'wall' ? PLACEMENT.Q7_WALL_DZ : 0
-      if (vertical) {
-        const pivotY = mount === 'floor' ? PLACEMENT.Q7_CENTER_Y : PLACEMENT.Q7_PIVOT_Y
-        modelMount.position.set(0, 0.5, dz)
-        modelMount.rotation.z = 90 * DEG
-        const sub = new THREE.Group()
-        sub.position.set(0, -pivotY, 0)
-        modelMount.add(sub)
-      } else {
-        const dy = mount === 'wall' ? PLACEMENT.Q7_WALL_DY : mount === 'ceiling' ? PLACEMENT.Q7_CEILING_DY : 0
-        if (dy !== 0 || dz !== 0) modelMount.position.set(0, dy, dz)
-      }
-    } else if (renderKind === 'line') {
-      const dz = mount === 'wall' ? PLACEMENT.LINE_WALL_DZ : 0
-      if (vertical) {
-        const dx =
-          slot === 'bottom'
-            ? -PLACEMENT.LINE_VERT_SHIFT
-            : slot === 'top'
-              ? PLACEMENT.LINE_VERT_SHIFT
-              : 0
-        const pivotY = mount === 'floor' ? PLACEMENT.LINE_CENTER_Y : PLACEMENT.LINE_PIVOT_Y
-        modelMount.position.set(dx, 0.5, dz)
-        modelMount.rotation.z = 90 * DEG
-        const sub = new THREE.Group()
-        sub.position.set(0, -pivotY, 0)
-        modelMount.add(sub)
-      } else if (mount === 'ceiling') {
-        modelMount.position.set(0, PLACEMENT.LINE_CEILING_DY, 0)
-      } else {
-        const dy =
-          slot === 'middle'
-            ? PLACEMENT.LINE_MIDDLE_DY
-            : slot === 'top'
-              ? PLACEMENT.LINE_TOP_DY
-              : 0
-        if (dy !== 0 || dz !== 0) modelMount.position.set(0, dy, dz)
-      }
+    if (mount === 'wall') {
+      SCRATCH_M2.makeTranslation(0, 0.5, 0)
+      SCRATCH_M3.makeRotationZ(-90 * DEG)
+      SCRATCH_M4.makeTranslation(0, -0.5, 0)
+      return out.multiply(SCRATCH_M2).multiply(SCRATCH_M3).multiply(SCRATCH_M4)
     }
+    return out
   }
 
-  let leafParent: THREE.Object3D = modelMount
-  while (leafParent.children.length === 1 && leafParent.children[0] instanceof THREE.Group) {
-    leafParent = leafParent.children[0]
-  }
+  out.makeTranslation(bx + 0.5, by, bz + 0.5)
+  SCRATCH_M1.makeRotationY(facingBlockYawDegrees(facing) * DEG)
+  out.multiply(SCRATCH_M1)
 
-  const bodyMat = new THREE.MeshLambertMaterial({
-    map: tex,
-    side: renderKind.startsWith('truss') ? THREE.DoubleSide : THREE.FrontSide,
-  })
-  const emissionMaterials: THREE.MeshBasicMaterial[] = []
-  const lensMaterials: THREE.MeshLambertMaterial[] = []
-  const emissionMeshes: THREE.Mesh[] = []
-  const lensMeshes: THREE.Mesh[] = []
-  const selectBoxes: THREE.Mesh[] = []
-  const selectable = !renderKind.startsWith('truss')
-
-  const articulated = renderKind === 'profile' || renderKind === 'follow'
-  const fixed = !articulated
-  const isPanel = renderKind === 'q7' || renderKind === 'line'
-  const pivot: [number, number, number] = raw.pivot || [0, 0.5, 0]
-  const neutralTilt = raw.neutralTilt ?? 0
-  let panPivot: THREE.Group | null = null
-  let headPivot: THREE.Group | null = null
-  let panelHaloMesh: THREE.Mesh | null = null
-  let panelHaloUniforms: PanelHaloUniforms | null = null
-
-  if (fixed) {
-    const bracketAngle = bracketRotationDegrees(renderKind, mount)
-    const basePart: RawPart | undefined = raw.parts.base
-      ? {
-          body: rotateXVertices(raw.parts.base.body, pivot, bracketAngle),
-          lens: raw.parts.base.lens,
-          emission: raw.parts.base.emission,
-        }
-      : undefined
-    const panPart: RawPart | undefined = raw.parts.pan
-      ? {
-          body: rotateXVertices(raw.parts.pan.body, pivot, bracketAngle),
-          lens: raw.parts.pan.lens,
-          emission: raw.parts.pan.emission,
-        }
-      : undefined
-    const headPart: RawPart | undefined = raw.parts.head
-      ? {
-          body: rotateXVertices(raw.parts.head.body, pivot, neutralTilt),
-          lens: rotateXVertices(raw.parts.head.lens, pivot, neutralTilt),
-          emission: rotateXVertices(raw.parts.head.emission, pivot, neutralTilt),
-        }
-      : undefined
-
-    attachPartMeshes(
-      leafParent,
-      basePart,
-      tex,
-      bodyMat,
-      emissionMaterials,
-      lensMaterials,
-      emissionMeshes,
-      lensMeshes,
-      selectBoxes,
-      selectable,
-      isPanel,
-    )
-    attachPartMeshes(
-      leafParent,
-      panPart,
-      tex,
-      bodyMat,
-      emissionMaterials,
-      lensMaterials,
-      emissionMeshes,
-      lensMeshes,
-      selectBoxes,
-      selectable,
-      isPanel,
-    )
-    attachPartMeshes(
-      leafParent,
-      headPart,
-      tex,
-      bodyMat,
-      emissionMaterials,
-      lensMaterials,
-      emissionMeshes,
-      lensMeshes,
-      selectBoxes,
-      selectable,
-      isPanel,
-    )
-
-    if (isPanel) {
-      const mergedEmission = [
-        ...(basePart?.emission ?? []),
-        ...(panPart?.emission ?? []),
-        ...(headPart?.emission ?? []),
-      ]
-      if (mergedEmission.length >= 32) {
-        const pb = measurePanelBounds(mergedEmission)
-        const haloPad = renderKind === 'q7' ? 0.56 : 0.46
-        const haloGeo = new THREE.PlaneGeometry(2 * (pb.halfW + haloPad), 2 * (pb.halfH + haloPad))
-        panelHaloUniforms = {
-          uColor: { value: new THREE.Color(0xffffff) },
-          uPower: { value: 0 },
-          uHalfSize: { value: new THREE.Vector2(pb.halfW, pb.halfH) },
-          uHaloPad: { value: haloPad },
-        }
-        const haloMat = new THREE.ShaderMaterial({
-          vertexShader: PANEL_HALO_VERT,
-          fragmentShader: PANEL_HALO_FRAG,
-          uniforms: panelHaloUniforms,
-          transparent: true,
-          blending: THREE.CustomBlending,
-          blendEquation: THREE.AddEquation,
-          blendSrc: THREE.OneFactor,
-          blendDst: THREE.OneFactor,
-          blendSrcAlpha: THREE.SrcAlphaFactor,
-          blendDstAlpha: THREE.OneFactor,
-          depthWrite: false,
-          side: THREE.DoubleSide,
-        })
-        panelHaloMesh = new THREE.Mesh(haloGeo, haloMat)
-        panelHaloMesh.position.set(
-          pb.cx + pb.nx * 0.016,
-          pb.cy + pb.ny * 0.016,
-          pb.cz + pb.nz * 0.016,
-        )
-        if (pb.nz < -0.999 && Math.abs(pb.nx) < 1e-3 && Math.abs(pb.ny) < 1e-3) {
-          panelHaloMesh.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI)
-        } else {
-          panelHaloMesh.quaternion.setFromUnitVectors(
-            new THREE.Vector3(0, 0, 1),
-            new THREE.Vector3(pb.nx, pb.ny, pb.nz),
-          )
-        }
-        panelHaloMesh.visible = false
-        panelHaloMesh.renderOrder = 6
-        leafParent.add(panelHaloMesh)
-      }
+  if (renderKind === 'profile' || renderKind === 'follow') {
+    if (mount === 'wall') {
+      SCRATCH_M2.makeTranslation(0, 0.5, 0.5)
+      SCRATCH_M3.makeRotationX(-90 * DEG)
+      return out.multiply(SCRATCH_M2).multiply(SCRATCH_M3)
     }
-  } else {
-    attachPartMeshes(
-      leafParent,
-      raw.parts.base,
-      tex,
-      bodyMat,
-      emissionMaterials,
-      lensMaterials,
-      emissionMeshes,
-      lensMeshes,
-      selectBoxes,
-      selectable,
-      false,
-    )
-    panPivot = new THREE.Group()
-    leafParent.add(panPivot)
-    attachPartMeshes(
-      panPivot,
-      raw.parts.pan,
-      tex,
-      bodyMat,
-      emissionMaterials,
-      lensMaterials,
-      emissionMeshes,
-      lensMeshes,
-      selectBoxes,
-      selectable,
-      false,
-    )
-
-    headPivot = new THREE.Group()
-    headPivot.position.set(pivot[0], pivot[1], pivot[2])
-    panPivot.add(headPivot)
-    const headOffset = new THREE.Group()
-    headOffset.position.set(-pivot[0], -pivot[1], -pivot[2])
-    headPivot.add(headOffset)
-    attachPartMeshes(
-      headOffset,
-      raw.parts.head,
-      tex,
-      bodyMat,
-      emissionMaterials,
-      lensMaterials,
-      emissionMeshes,
-      lensMeshes,
-      selectBoxes,
-      selectable,
-      false,
-    )
-  }
-
-  if (fixtureId) {
-    for (const m of selectBoxes) {
-      m.userData.fixtureId = fixtureId
+    if (mount === 'ceiling') {
+      SCRATCH_M2.makeTranslation(0, 1.0, 0)
+      SCRATCH_M3.makeRotationZ(180 * DEG)
+      return out.multiply(SCRATCH_M2).multiply(SCRATCH_M3)
     }
+    return out
   }
 
-  return {
-    root,
-    panPivot,
-    headPivot,
-    pivot,
-    neutralTilt,
-    fixed,
-    emissionMaterials,
-    lensMaterials,
-    emissionMeshes,
-    lensMeshes,
-    panelHaloMesh,
-    panelHaloUniforms,
-    selectBoxes,
+  if (renderKind === 'laser') {
+    if (mount === 'wall') {
+      SCRATCH_M2.makeTranslation(0, PLACEMENT.LASER_WALL_DY, PLACEMENT.LASER_WALL_DZ)
+      return out.multiply(SCRATCH_M2)
+    }
+    if (mount === 'ceiling') {
+      SCRATCH_M2.makeTranslation(0, PLACEMENT.LASER_CEILING_DY, 0)
+      return out.multiply(SCRATCH_M2)
+    }
+    return out
   }
+
+  if (renderKind === 'q7') {
+    const dz = mount === 'wall' ? PLACEMENT.Q7_WALL_DZ : 0
+    if (vertical) {
+      const pivotY = mount === 'floor' ? PLACEMENT.Q7_CENTER_Y : PLACEMENT.Q7_PIVOT_Y
+      SCRATCH_M2.makeTranslation(0, 0.5, dz)
+      SCRATCH_M3.makeRotationZ(90 * DEG)
+      SCRATCH_M4.makeTranslation(0, -pivotY, 0)
+      return out.multiply(SCRATCH_M2).multiply(SCRATCH_M3).multiply(SCRATCH_M4)
+    }
+    const dy =
+      mount === 'wall' ? PLACEMENT.Q7_WALL_DY : mount === 'ceiling' ? PLACEMENT.Q7_CEILING_DY : 0
+    if (dy !== 0 || dz !== 0) {
+      SCRATCH_M2.makeTranslation(0, dy, dz)
+      return out.multiply(SCRATCH_M2)
+    }
+    return out
+  }
+
+  if (renderKind === 'line') {
+    const dz = mount === 'wall' ? PLACEMENT.LINE_WALL_DZ : 0
+    if (vertical) {
+      const dx =
+        slot === 'bottom'
+          ? -PLACEMENT.LINE_VERT_SHIFT
+          : slot === 'top'
+            ? PLACEMENT.LINE_VERT_SHIFT
+            : 0
+      const pivotY = mount === 'floor' ? PLACEMENT.LINE_CENTER_Y : PLACEMENT.LINE_PIVOT_Y
+      SCRATCH_M2.makeTranslation(dx, 0.5, dz)
+      SCRATCH_M3.makeRotationZ(90 * DEG)
+      SCRATCH_M4.makeTranslation(0, -pivotY, 0)
+      return out.multiply(SCRATCH_M2).multiply(SCRATCH_M3).multiply(SCRATCH_M4)
+    }
+    if (mount === 'ceiling') {
+      SCRATCH_M2.makeTranslation(0, PLACEMENT.LINE_CEILING_DY, 0)
+      return out.multiply(SCRATCH_M2)
+    }
+    const dy = slot === 'middle' ? PLACEMENT.LINE_MIDDLE_DY : slot === 'top' ? PLACEMENT.LINE_TOP_DY : 0
+    if (dy !== 0 || dz !== 0) {
+      SCRATCH_M2.makeTranslation(0, dy, dz)
+      return out.multiply(SCRATCH_M2)
+    }
+    return out
+  }
+
+  return out
 }

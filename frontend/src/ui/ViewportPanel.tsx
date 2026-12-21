@@ -1,7 +1,11 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { CopyPlus, ExternalLink, Eye, EyeOff, LassoSelect, Layers, RotateCcw } from 'lucide-react'
 import { COPY } from '../copy/strings'
 import { liveFrameBus } from '../engine/liveFrameBus'
+import {
+  formatSceneOptionLabel,
+  sceneMatchesStage,
+} from '../engine/projectStage'
 import {
   StageRenderer,
   type CameraPreset,
@@ -26,6 +30,7 @@ interface ViewportPanelProps {
   onReady?: () => void
   sceneDoc: SceneDocument | null
   scenes: ExportedSceneSummary[]
+  boundStageId?: string
   activeSceneName: string
   onSelectScene: (name: string) => void
   snapshot: Snapshot | null
@@ -55,6 +60,7 @@ export const ViewportPanel = memo(function ViewportPanel({
   onReady,
   sceneDoc,
   scenes,
+  boundStageId = '',
   activeSceneName,
   onSelectScene,
   snapshot,
@@ -92,13 +98,23 @@ export const ViewportPanel = memo(function ViewportPanel({
   const [multiSelectMode, setMultiSelectMode] = useState(false)
   const [lassoMode, setLassoMode] = useState(false)
   const [selectionOverlay, setSelectionOverlay] = useState<SelectionOverlay | null>(null)
-  const [stats, setStats] = useState<TelemetryStats>({
-    fps: 0,
-    drawCalls: 0,
-    activeBeams: 0,
-    fixtureCount: 0,
-    blockCount: 0,
-  })
+  const onlineStageById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const st of snapshot?.stages ?? []) {
+      if (st.id && st.name) map.set(st.id, st.name)
+    }
+    return map
+  }, [snapshot?.stages])
+  const visibleScenes = useMemo(() => {
+    if (!boundStageId) return scenes
+    return scenes.filter((s) => sceneMatchesStage(s, boundStageId))
+  }, [scenes, boundStageId])
+  const noBoundStageScene = Boolean(boundStageId && visibleScenes.length === 0)
+  const boundStageName = boundStageId ? onlineStageById.get(boundStageId) || '' : ''
+  const [hasFixtures, setHasFixtures] = useState(false)
+  const fpsRef = useRef<HTMLSpanElement | null>(null)
+  const beamsRef = useRef<HTMLSpanElement | null>(null)
+  const hasFixturesRef = useRef(false)
   const latestRef = useRef({
     active,
     useShowBus,
@@ -165,7 +181,15 @@ export const ViewportPanel = memo(function ViewportPanel({
           onSelectPyro: (id, additive) => onSelectPyroRef.current?.(id, additive),
           onSelectFixtures: (ids, additive) => onSelectFixturesRef.current?.(ids, additive),
           onSelectionOverlay: (overlay) => setSelectionOverlay(overlay),
-          onTelemetry: (s) => setStats(s),
+          onTelemetry: (s: TelemetryStats) => {
+            if (fpsRef.current) fpsRef.current.textContent = `${s.fps} FPS`
+            if (beamsRef.current) beamsRef.current.textContent = `${s.activeBeams} / ${s.fixtureCount} 光束`
+            const nextHas = s.fixtureCount > 0
+            if (nextHas !== hasFixturesRef.current) {
+              hasFixturesRef.current = nextHas
+              setHasFixtures(nextHas)
+            }
+          },
         })
       } catch {
         setSceneLoading(false)
@@ -197,8 +221,8 @@ export const ViewportPanel = memo(function ViewportPanel({
       if (cur.serverTimeMs) renderer.setServerTimeMs(cur.serverTimeMs)
       renderer.updateSnapshot(cur.snapshot, cur.pyroStageId, cur.pyroLayout)
       const udpSnap = liveFrameBus.getUdpSnapshot()
-      if (udpSnap.serverTimeMs > 0) {
-        renderer.setServerTimeMs(udpSnap.serverTimeMs)
+      if (udpSnap.map.size > 0 || udpSnap.serverTimeMs > 0) {
+        renderer.seedUdpStates(udpSnap.map, udpSnap.serverTimeMs)
       }
       renderer.setPaused(!cur.active)
       if (cur.active) {
@@ -228,11 +252,18 @@ export const ViewportPanel = memo(function ViewportPanel({
   }, [active, sceneDoc])
 
   useEffect(() => {
+    if (!active) return
     rendererRef.current?.updateSnapshot(snapshot, pyroStageId, pyroLayout)
-  }, [snapshot, pyroStageId, pyroLayout])
+  }, [active, snapshot, pyroStageId, pyroLayout])
 
   useEffect(() => {
     if (!active) return
+    const udpSnap = liveFrameBus.getUdpSnapshot()
+    if (udpSnap.map.size > 0 || udpSnap.serverTimeMs > 0) {
+      rendererRef.current?.seedUdpStates(udpSnap.map, udpSnap.serverTimeMs)
+    } else {
+      rendererRef.current?.clearUdpStates()
+    }
     return liveFrameBus.subscribeUdp((frame) => {
       rendererRef.current?.applyUdpFrame(frame)
     })
@@ -262,22 +293,24 @@ export const ViewportPanel = memo(function ViewportPanel({
   }, [active, useShowBus])
 
   useEffect(() => {
-    if (!useShowBus) {
-      rendererRef.current?.setShowOverrides(showOverrides)
-    }
-  }, [useShowBus, showOverrides])
+    if (!active || useShowBus) return
+    rendererRef.current?.setShowOverrides(showOverrides)
+  }, [active, useShowBus, showOverrides])
 
   useEffect(() => {
+    if (!active) return
     rendererRef.current?.setOptimisticOverrides(optimisticOverrides)
-  }, [optimisticOverrides])
+  }, [active, optimisticOverrides])
 
   useEffect(() => {
+    if (!active) return
     rendererRef.current?.setSelectedIds(selectedIds)
-  }, [selectedIds])
+  }, [active, selectedIds])
 
   useEffect(() => {
+    if (!active) return
     rendererRef.current?.setSelectedPyroIds(selectedPyroIds ?? [])
-  }, [selectedPyroIds])
+  }, [active, selectedPyroIds])
 
   useEffect(() => {
     rendererRef.current?.setRenderMode(renderMode)
@@ -354,15 +387,23 @@ export const ViewportPanel = memo(function ViewportPanel({
           <Layers size={13} strokeWidth={1.5} style={{ marginLeft: 3, color: 'var(--text-secondary)', flexShrink: 0 }} />
           <select
             className="mk-select"
-            value={activeSceneName}
+            aria-label={COPY.viewport.selectScene}
+            disabled={noBoundStageScene}
+            value={noBoundStageScene ? '' : activeSceneName}
             onChange={(e) => onSelectScene(e.target.value)}
           >
-            <option value="">{COPY.viewport.selectScene}</option>
-            {scenes.map((s) => (
-              <option key={s.name} value={s.name}>
-                {s.name} · {s.fixtureCount} 盏
-              </option>
-            ))}
+            {noBoundStageScene ? (
+              <option value="">{COPY.viewport.noStageScene}</option>
+            ) : (
+              <>
+                <option value="">{COPY.viewport.selectScene}</option>
+                {visibleScenes.map((s) => (
+                  <option key={s.name} value={s.name}>
+                    {formatSceneOptionLabel(s, onlineStageById)}
+                  </option>
+                ))}
+              </>
+            )}
           </select>
 
           <button
@@ -391,8 +432,8 @@ export const ViewportPanel = memo(function ViewportPanel({
         </div>
 
         <div className="mk-hud-group mk-telemetry tabular">
-          <span>{stats.fps} FPS</span>
-          <span>{stats.activeBeams} / {stats.fixtureCount} 光束</span>
+          <span ref={fpsRef}>0 FPS</span>
+          <span ref={beamsRef}>0 / 0 光束</span>
           <span>
             {status?.udpState === 'active'
               ? `UDP ${status.udpRttMs} ms`
@@ -408,6 +449,15 @@ export const ViewportPanel = memo(function ViewportPanel({
           )}
         </div>
       </div>
+
+      {noBoundStageScene && !sceneLoading && (
+        <div className="mk-viewport-notice" role="status">
+          <span className="mk-viewport-notice-title">
+            {boundStageName ? `舞台「${boundStageName}」暂无导出的 3D 场馆` : COPY.viewport.noStageScene}
+          </span>
+          <span className="mk-viewport-notice-sub">{COPY.viewport.noStageSceneHint}</span>
+        </div>
+      )}
 
       <div className="mk-viewport-hud-bl">
         <div className="mk-hud-group">
@@ -434,7 +484,7 @@ export const ViewportPanel = memo(function ViewportPanel({
         </div>
       </div>
 
-      {!sceneLoading && !sceneDoc && stats.fixtureCount === 0 &&
+      {!sceneLoading && !sceneDoc && !hasFixtures &&
         !(snapshot?.pyroDevices ?? pyroLayout)?.some((d) =>
           pyroStageId === UNBOUND_PYRO_STAGE
             ? !d.stageId

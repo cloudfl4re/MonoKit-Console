@@ -13,16 +13,31 @@ import {
   type Snapshot,
   type UdpFramePayload,
 } from '../types/monokit'
-import { evaluateEffect } from './effectEvaluator'
-import { PyroMarkers } from './pyroMarkers'
+import { createEvaluatedOutput, evaluateEffectInto } from './effectEvaluator'
+import {
+  FixtureBatchManager,
+  IDLE_LENS_HEX,
+  MC_ADDITIVE_BLEND,
+  SelectionBoxBatch,
+  type FixtureBatchDescriptor,
+  type FixtureBatchHandle,
+} from './fixtureBatch'
 import {
   DEFAULT_OPTICS,
+  type ArticulationAngles,
   type OpticsSpec,
   beamDirection,
-  computeArticulation,
+  computeArticulationInto,
   computeEmitterWorldOrigin,
 } from './fixtureOptics'
-import { createPlacementNode, loadOpticsMap, type FixtureRig } from './pixelModelLoader'
+import {
+  computePlacementLeafMatrix,
+  getFixtureTemplateKey,
+  loadFixtureTemplate,
+  loadOpticsMap,
+  type FixtureModelTemplate,
+} from './pixelModelLoader'
+import { PyroMarkers } from './pyroMarkers'
 
 export type CameraPreset = 'front' | 'top' | 'left' | 'right' | 'reset'
 export type RenderMode = 'vanilla' | 'clay'
@@ -39,23 +54,12 @@ export interface TelemetryStats {
   blockCount: number
 }
 
-interface SpotBeamUniforms {
-  [uniform: string]: THREE.IUniform
-  uColor: { value: THREE.Color }
-  uBrightness: { value: number }
-  uAperture: { value: number }
-  uFarRadius: { value: number }
-  uHitDist: { value: number }
-  uMaxLength: { value: number }
-  uCosHalf: { value: number }
-  uSinHalf: { value: number }
-  uHasHit: { value: number }
-}
-
-interface HitSpotUniforms {
-  [uniform: string]: THREE.IUniform
-  uColor: { value: THREE.Color }
-  uBrightness: { value: number }
+interface FixtureTransition {
+  from: LightingState
+  target: LightingState
+  startPerf: number
+  durationMs: number
+  settled: boolean
 }
 
 interface FixtureInstance {
@@ -79,18 +83,19 @@ interface FixtureInstance {
   followSuppressed: boolean
   followSmooth: { initialized: boolean; pan: number; tilt: number; length: number }
   fallbackState: LightingState
-  rig: FixtureRig | null
-  beamGroup: THREE.Group
-  selectionBox: THREE.LineSegments | null
-  spotBeam: THREE.Mesh | null
-  spotUniforms: SpotBeamUniforms | null
-  hitDisc: THREE.Mesh | null
-  hitUniforms: HitSpotUniforms | null
-  laserSheetMesh: THREE.Mesh | null
-  laserSheetUniforms: HitSpotUniforms | null
-  sheetCap: number
-  sheetPos: Float32Array
-  sheetUv: Float32Array
+  selectable: boolean
+  neutralTilt: number
+  pickBox: THREE.Box3
+  batchHandle: FixtureBatchHandle | null
+  headMatrix: THREE.Matrix4
+  transition: FixtureTransition | null
+  fromState: LightingState
+  interpState: LightingState
+  lastLit: boolean
+  lastLensColor: number
+  lastLensHidden: boolean
+  lastArtPan: number
+  lastArtTilt: number
 }
 
 const DEFAULT_FALLBACK_STATE: LightingState = {
@@ -138,97 +143,6 @@ const DEFAULT_FALLBACK_STATE: LightingState = {
   },
 }
 
-const SPOT_VERT = /* glsl */ `
-attribute float aT;
-attribute vec3 aRadDir;
-
-uniform float uAperture;
-uniform float uFarRadius;
-uniform float uHitDist;
-uniform float uMaxLength;
-uniform float uCosHalf;
-uniform float uSinHalf;
-
-varying float vZNorm;
-varying float vT;
-varying float vRadius;
-varying vec3 vViewPos;
-varying vec3 vViewNormal;
-
-void main() {
-  float r = mix(uAperture, uFarRadius, aT);
-  vec3 localPos = vec3(aRadDir.x * r, aT * uHitDist, aRadDir.z * r);
-  vec3 localNormal = normalize(vec3(aRadDir.x * uCosHalf, -uSinHalf, aRadDir.z * uCosHalf));
-  vec4 mvPos = modelViewMatrix * vec4(localPos, 1.0);
-  vViewPos = mvPos.xyz;
-  vViewNormal = normalMatrix * localNormal;
-  vT = aT;
-  vRadius = r;
-  vZNorm = clamp((aT * uHitDist) / max(uMaxLength, 0.01), 0.0, 1.0);
-  gl_Position = projectionMatrix * mvPos;
-}
-`
-
-const SPOT_FRAG = /* glsl */ `
-uniform vec3 uColor;
-uniform float uBrightness;
-uniform float uAperture;
-uniform float uHasHit;
-
-varying float vZNorm;
-varying float vT;
-varying float vRadius;
-varying vec3 vViewPos;
-varying vec3 vViewNormal;
-
-void main() {
-  float airDecay = 0.65 + 0.35 * exp(-1.4 * vZNorm);
-  float rangeFade = 1.0 - smoothstep(0.75, 1.0, vZNorm);
-  float hitFade = uHasHit > 0.5 ? (1.0 - smoothstep(0.84, 1.0, vT)) : 1.0;
-
-  float refRadius = max(uAperture, 0.15);
-  float spread = max(1.0, vRadius / refRadius);
-  float spreadAtten = 1.0 / (1.0 + 0.44 * (spread - 1.0));
-
-  float nLen = length(vViewNormal);
-  float vLen = length(vViewPos);
-  if (nLen <= 1e-4 || vLen <= 1e-4) discard;
-  float ndotv = abs(dot(vViewNormal / nLen, -vViewPos / vLen));
-  if (ndotv <= 1e-4) discard;
-  float edge = pow(ndotv, 2.2);
-
-  float nearFade = smoothstep(0.35, 1.35, vLen);
-  float alpha = 0.26 * uBrightness * spreadAtten * airDecay * rangeFade * hitFade * edge * nearFade;
-  if (alpha <= 0.0005) discard;
-
-  vec3 col = mix(uColor, vec3(1.0), 0.22 * pow(ndotv, 3.0) * (1.0 - vZNorm * 0.6));
-  gl_FragColor = vec4(col * alpha * 2.0, alpha);
-}
-`
-
-const HIT_SPOT_VERT = /* glsl */ `
-varying vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
-`
-
-const HIT_SPOT_FRAG = /* glsl */ `
-uniform vec3 uColor;
-uniform float uBrightness;
-varying vec2 vUv;
-void main() {
-  float r = length((vUv - vec2(0.5)) * 2.0) * 1.38;
-  if (r >= 1.38) discard;
-  float radialFade = exp(-1.55 * r * r) * (1.0 - smoothstep(0.92, 1.38, r));
-  float alpha = 0.46 * uBrightness * radialFade;
-  if (alpha <= 0.0005) discard;
-  vec3 col = mix(uColor, vec3(1.0), 0.28 * radialFade);
-  gl_FragColor = vec4(col * alpha * 1.85, alpha);
-}
-`
-
 const LASER_RIBBON_VERT = /* glsl */ `
 attribute vec4 aColor;
 varying vec2 vUv;
@@ -265,80 +179,30 @@ void main() {
 }
 `
 
-const LASER_SHEET_VERT = /* glsl */ `
+const LASER_SHEET_BATCH_VERT = /* glsl */ `
+attribute vec4 aColor;
 varying float vT;
+varying vec4 vColor;
 void main() {
   vT = uv.x;
+  vColor = aColor;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }
 `
 
-const LASER_SHEET_FRAG = /* glsl */ `
-uniform vec3 uColor;
-uniform float uBrightness;
+const LASER_SHEET_BATCH_FRAG = /* glsl */ `
 varying float vT;
+varying vec4 vColor;
 void main() {
   float axial = (0.55 + 0.45 * exp(-1.3 * vT)) * (1.0 - smoothstep(0.82, 1.0, vT));
-  float alpha = 0.24 * uBrightness * axial;
+  float alpha = 0.24 * vColor.a * axial;
   if (alpha <= 0.001) discard;
-  gl_FragColor = vec4(uColor * alpha * 1.4, alpha);
+  gl_FragColor = vec4(vColor.rgb * alpha * 1.4, alpha);
 }
 `
 
-const MC_ADDITIVE_BLEND = {
-  blending: THREE.CustomBlending,
-  blendEquation: THREE.AddEquation,
-  blendSrc: THREE.OneFactor,
-  blendDst: THREE.OneFactor,
-  blendSrcAlpha: THREE.SrcAlphaFactor,
-  blendDstAlpha: THREE.OneFactor,
-} as const
-
-function createBeamConeGeometry(radialSegs = 32, axialRings = 8): THREE.BufferGeometry {
-  const geom = new THREE.BufferGeometry()
-  const positions: number[] = []
-  const aT: number[] = []
-  const aRadDir: number[] = []
-  const indices: number[] = []
-  const cols = radialSegs + 1
-  const nodes = [0.0, 0.05, 0.12, 0.22, 0.36, 0.54, 0.72, 0.88, 1.0]
-
-  for (let s = 0; s <= axialRings; s++) {
-    const t = nodes[s] ?? s / axialRings
-    for (let i = 0; i <= radialSegs; i++) {
-      const a = (i / radialSegs) * Math.PI * 2
-      const cx = Math.cos(a)
-      const sz = Math.sin(a)
-      positions.push(cx, t, sz)
-      aT.push(t)
-      aRadDir.push(cx, 0, sz)
-    }
-  }
-  for (let s = 0; s < axialRings; s++) {
-    for (let i = 0; i < radialSegs; i++) {
-      const a = s * cols + i
-      const b = a + cols
-      const c = b + 1
-      const d = a + 1
-      indices.push(a, b, c, a, c, d)
-    }
-  }
-  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-  geom.setAttribute('aT', new THREE.Float32BufferAttribute(aT, 1))
-  geom.setAttribute('aRadDir', new THREE.Float32BufferAttribute(aRadDir, 3))
-  geom.setIndex(indices)
-  return geom
-}
-
-const BEAM_CONE_GEO = createBeamConeGeometry(32, 8)
-
-const UNIT_RING_DISC = new THREE.PlaneGeometry(2, 2)
-UNIT_RING_DISC.rotateX(-Math.PI / 2)
-
-const UNIT_BOX_EDGES = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.04, 1.04, 1.04))
-
 const UP_Y = new THREE.Vector3(0, 1, 0)
-const WHITE_COLOR = new THREE.Color(0xffffff)
+const UNIT_SCALE = new THREE.Vector3(1, 1, 1)
 const SHOW_EPOCH_MS = 1_700_000_000_000.0
 
 interface SavedCameraState {
@@ -353,6 +217,66 @@ interface SavedCameraState {
 const CAMERA_CACHE = new Map<string, SavedCameraState>()
 const CAMERA_STORAGE_PREFIX = 'monokit.camera.v1:'
 
+function flushAttrRange(attr: THREE.BufferAttribute, vertCount: number) {
+  attr.clearUpdateRanges()
+  attr.addUpdateRange(0, vertCount * attr.itemSize)
+  attr.needsUpdate = true
+}
+
+function cloneLightingState(st: LightingState): LightingState {
+  return {
+    ...st,
+    effect: { ...st.effect },
+  }
+}
+
+function copyLightingStateInto(dst: LightingState, src: LightingState) {
+  dst.enabled = src.enabled
+  dst.color = src.color
+  dst.intensity = src.intensity
+  dst.pan = src.pan
+  dst.tilt = src.tilt
+  dst.angle = src.angle
+  dst.length = src.length
+  dst.beamCount = src.beamCount
+  dst.fanAngle = src.fanAngle
+  dst.fanRoll = src.fanRoll
+  dst.thickness = src.thickness
+  dst.laserSheet = src.laserSheet
+  dst.revision = src.revision
+  dst.followTarget = src.followTarget
+  const de = dst.effect
+  const se = src.effect
+  de.movement = se.movement
+  de.amplitude = se.amplitude
+  de.freq = se.freq
+  de.rotateSpeed = se.rotateSpeed
+  de.colorMode = se.colorMode
+  de.hsvSpeed = se.hsvSpeed
+  de.phase = se.phase
+  de.saturation = se.saturation
+  de.value = se.value
+  de.strobe = se.strobe
+  de.strobeTicks = se.strobeTicks
+  de.holdStrobe = se.holdStrobe
+  de.breathe = se.breathe
+  de.breathePeriod = se.breathePeriod
+  de.flow = se.flow
+  de.flowDirection = se.flowDirection
+  de.flowSpeed = se.flowSpeed
+  de.flowWidth = se.flowWidth
+  de.flowGap = se.flowGap
+  de.flowSlot = se.flowSlot
+  de.flowCount = se.flowCount
+  de.delayTicks = se.delayTicks
+  de.carouselSlot = se.carouselSlot
+  de.carouselCount = se.carouselCount
+  de.carouselTicks = se.carouselTicks
+  de.instantSwitch = se.instantSwitch
+  de.streamSmooth = se.streamSmooth
+  de.start = se.start
+}
+
 export class StageRenderer {
   private container: HTMLElement
   private renderer: THREE.WebGLRenderer
@@ -364,6 +288,10 @@ export class StageRenderer {
   private pyroLayout?: PyroPlacement[]
   private studioOrigin = new THREE.Vector3()
   private beamsGroup = new THREE.Group()
+
+  private fixtureBatches: FixtureBatchManager
+  private selectionBatch = new SelectionBoxBatch()
+
   private laserBatchMesh: THREE.Mesh
   private laserPosScratch: number[] = []
   private laserUvScratch: number[] = []
@@ -373,6 +301,15 @@ export class StageRenderer {
   private laserUvArr = new Float32Array(0)
   private laserColArr = new Float32Array(0)
 
+  private laserSheetBatchMesh: THREE.Mesh
+  private laserSheetPosScratch: number[] = []
+  private laserSheetUvScratch: number[] = []
+  private laserSheetColScratch: number[] = []
+  private laserSheetCapacity = 0
+  private laserSheetPosArr = new Float32Array(0)
+  private laserSheetUvArr = new Float32Array(0)
+  private laserSheetColArr = new Float32Array(0)
+
   private opticsMap: Record<string, OpticsSpec> = DEFAULT_OPTICS
   private currentDoc: SceneDocument | null = null
   private sceneBoundsCenter = new THREE.Vector3(0, 2, 0)
@@ -380,13 +317,10 @@ export class StageRenderer {
 
   private snapshot: Snapshot | null = null
   private snapshotById = new Map<string, Fixture>()
+  private prevSnapshotById = new Map<string, Fixture>()
   private udpStates = new Map<string, LightingState>()
   private showOverrides = new Map<string, LightingState>()
   private optimisticOverrides = new Map<string, LightingState>()
-  private fixtureTransitions = new Map<
-    string,
-    { from: LightingState; target: LightingState; startPerf: number; durationMs: number }
-  >()
   private flowOrder = new Map<string, { slot: number; count: number }>()
   private serverOffsetMs = 0
 
@@ -395,24 +329,33 @@ export class StageRenderer {
   private showClockSyncPerf = 0
 
   private instances = new Map<string, FixtureInstance>()
+  private instancesList: FixtureInstance[] = []
   private selectedIds = new Set<string>()
+  private selectedPositionsScratch: FixtureInstance[] = []
   private beamsVisible = true
   private showModeActive = false
 
   private tmpOrigin = new THREE.Vector3()
   private tmpDir = new THREE.Vector3()
   private tmpQuat = new THREE.Quaternion()
+  private tmpBeamMat = new THREE.Matrix4()
   private tmpMid = new THREE.Vector3()
   private tmpFwd = new THREE.Vector3()
   private tmpRight = new THREE.Vector3()
   private tmpUp = new THREE.Vector3()
   private tmpSpanAxis = new THREE.Vector3()
   private tmpRayDir = new THREE.Vector3()
+  private tmpCamFwd = new THREE.Vector3()
+  private tmpCamRight = new THREE.Vector3()
+  private tmpCamUp = new THREE.Vector3()
+  private tmpHitPt = new THREE.Vector3()
+  private tmpNdc = new THREE.Vector2()
+  private tmpProj = new THREE.Vector3()
   private tmpColor = new THREE.Color()
+  private scratchEval = createEvaluatedOutput()
+  private scratchArt: ArticulationAngles = { pan: 0, tilt: 0 }
   private rayEndpointsScratch: THREE.Vector3[] = []
   private rayDirsScratch: THREE.Vector3[] = []
-  private sheetVertsScratch: number[] = []
-  private sheetUvsScratch: number[] = []
 
   private target = new THREE.Vector3(0, 2, 0)
   private desiredTarget = new THREE.Vector3(0, 2, 0)
@@ -445,6 +388,11 @@ export class StageRenderer {
   private fpsFrames = 0
   private fpsAccum = 0
   private currentFps = 60
+
+  private baseMaxDpr = Math.min(window.devicePixelRatio || 1, 1.5)
+  private currentDpr = this.baseMaxDpr
+  private lowFpsStreak = 0
+  private highFpsStreak = 0
 
   private onSelectCb?: (id: string, additive: boolean) => void
   private onSelectPyro?: (id: string, additive: boolean) => void
@@ -479,7 +427,7 @@ export class StageRenderer {
     this.camera = new THREE.PerspectiveCamera(54, w / h, 0.1, 420)
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    this.renderer.setPixelRatio(this.currentDpr)
     this.renderer.setSize(w, h)
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
     container.appendChild(this.renderer.domElement)
@@ -506,7 +454,23 @@ export class StageRenderer {
     this.laserBatchMesh.renderOrder = 6
     this.beamsGroup.add(this.laserBatchMesh)
 
-    this.scene.add(this.fixturesGroup, this.beamsGroup, this.pyro.group)
+    const sheetGeo = new THREE.BufferGeometry()
+    const sheetMat = new THREE.ShaderMaterial({
+      vertexShader: LASER_SHEET_BATCH_VERT,
+      fragmentShader: LASER_SHEET_BATCH_FRAG,
+      transparent: true,
+      ...MC_ADDITIVE_BLEND,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+    this.laserSheetBatchMesh = new THREE.Mesh(sheetGeo, sheetMat)
+    this.laserSheetBatchMesh.frustumCulled = false
+    this.laserSheetBatchMesh.visible = false
+    this.laserSheetBatchMesh.renderOrder = 5
+    this.beamsGroup.add(this.laserSheetBatchMesh)
+
+    this.fixtureBatches = new FixtureBatchManager(this.fixturesGroup, this.beamsGroup)
+    this.scene.add(this.fixturesGroup, this.beamsGroup, this.selectionBatch.mesh, this.pyro.group)
 
     loadOpticsMap().then((m) => {
       this.opticsMap = m
@@ -612,6 +576,8 @@ export class StageRenderer {
       this.lastTickT = performance.now()
       this.fpsFrames = 0
       this.fpsAccum = 0
+      this.lowFpsStreak = 0
+      this.highFpsStreak = 0
       if (!this.rafId) {
         this.loop()
       }
@@ -627,13 +593,25 @@ export class StageRenderer {
     this.beamsGroup.visible = visible
   }
 
-  setSelectedIds(ids: string[]) {
-    this.selectedIds = new Set(ids)
-    for (const inst of this.instances.values()) {
-      if (inst.selectionBox) {
-        inst.selectionBox.visible = this.selectedIds.has(inst.liveId)
+  private refreshSelectionBatch() {
+    if (this.selectedIds.size === 0 || this.instancesList.length === 0) {
+      this.selectionBatch.clear()
+      return
+    }
+    const list = this.selectedPositionsScratch
+    list.length = 0
+    for (let i = 0; i < this.instancesList.length; i++) {
+      const inst = this.instancesList[i]
+      if (this.selectedIds.has(inst.liveId)) {
+        list.push(inst)
       }
     }
+    this.selectionBatch.update(list)
+  }
+
+  setSelectedIds(ids: string[]) {
+    this.selectedIds = new Set(ids)
+    this.refreshSelectionBatch()
   }
 
   setMultiSelectMode(enabled: boolean) {
@@ -720,7 +698,8 @@ export class StageRenderer {
   private recomputeFlowOrder() {
     this.flowOrder.clear()
     const buckets = new Map<string, FixtureInstance[]>()
-    for (const inst of this.instances.values()) {
+    for (let i = 0; i < this.instancesList.length; i++) {
+      const inst = this.instancesList[i]
       if (
         inst.kind !== 'profile' &&
         inst.kind !== 'follow' &&
@@ -909,28 +888,88 @@ export class StageRenderer {
 
   updateSnapshot(snap: Snapshot | null, pyroStageId = '', pyroLayout?: PyroPlacement[]) {
     const prevCount = this.snapshot?.fixtures?.length ?? 0
+    const prevPyroCount = (this.snapshot?.pyroDevices?.length ?? 0) + (this.pyroLayout?.length ?? 0)
+    const nextPyroCount = (snap?.pyroDevices?.length ?? 0) + (pyroLayout?.length ?? 0)
+    const prevStage = this.pyroStageId
     this.pyroStageId = pyroStageId
     this.pyroLayout = pyroLayout
     this.snapshot = snap
-    this.snapshotById.clear()
-    if (snap?.fixtures) {
-      for (const f of snap.fixtures) {
-        this.snapshotById.set(f.id, f)
+
+    const prevMap = this.snapshotById
+    const nextMap = this.prevSnapshotById
+    nextMap.clear()
+    let flowChanged = false
+    const fixtures = snap?.fixtures
+    if (fixtures) {
+      for (let i = 0; i < fixtures.length; i++) {
+        const f = fixtures[i]
+        nextMap.set(f.id, f)
+        if (!flowChanged) {
+          const prevF = prevMap.get(f.id)
+          if (!prevF || prevF.state.effect.flow !== f.state.effect.flow) {
+            flowChanged = true
+          }
+        }
       }
     }
-    if (!this.currentDoc && (snap?.fixtures?.length ?? 0) !== prevCount) {
+    if (nextMap.size !== prevMap.size) {
+      flowChanged = true
+    }
+    prevMap.clear()
+    this.snapshotById = nextMap
+    this.prevSnapshotById = prevMap
+
+    if (!this.currentDoc && ((fixtures?.length ?? 0) !== prevCount || prevStage !== pyroStageId)) {
       void this.rebuildFixtures()
     } else {
-      this.syncPyroMarkers()
-      this.rebindLiveIds()
+      if (prevPyroCount > 0 || nextPyroCount > 0 || prevStage !== pyroStageId) {
+        this.syncPyroMarkers()
+      }
+      const flowMetaChanged = this.rebindLiveIds()
+      if (flowChanged || flowMetaChanged) {
+        this.recomputeFlowOrder()
+      }
+    }
+  }
+
+  clearUdpStates() {
+    if (this.udpStates.size === 0) return
+    this.udpStates.clear()
+    this.recomputeFlowOrder()
+  }
+
+  seedUdpStates(map: Map<string, LightingState>, serverTimeMs: number) {
+    if (serverTimeMs > 0) {
+      this.setServerTimeMs(serverTimeMs)
+    }
+    let flowSigChanged = false
+    for (const [id, st] of map) {
+      const prev = this.udpStates.get(id)
+      if (!prev || prev.effect.flow !== st.effect.flow) {
+        flowSigChanged = true
+      }
+      this.udpStates.set(id, st)
+    }
+    if (flowSigChanged) {
       this.recomputeFlowOrder()
     }
   }
 
   applyUdpFrame(frame: UdpFramePayload) {
-    this.serverOffsetMs = frame.serverTimeMs - performance.timeOrigin - performance.now()
+    if (frame.serverTimeMs > 0) {
+      this.serverOffsetMs = frame.serverTimeMs - performance.timeOrigin - performance.now()
+    }
     let flowSigChanged = false
-    for (const [id, st] of Object.entries(frame.updates)) {
+    if (frame.reset) {
+      if (this.udpStates.size > 0) {
+        this.udpStates.clear()
+        flowSigChanged = true
+      }
+    }
+    const updates = frame.updates
+    for (const id in updates) {
+      if (!Object.prototype.hasOwnProperty.call(updates, id)) continue
+      const st = updates[id]
       const prev = this.udpStates.get(id)
       if (!prev || prev.effect.flow !== st.effect.flow) {
         flowSigChanged = true
@@ -954,12 +993,17 @@ export class StageRenderer {
     this.showClockSyncPerf = performance.now()
   }
 
+  private clearAllTransitions() {
+    for (let i = 0; i < this.instancesList.length; i++) {
+      this.instancesList[i].transition = null
+    }
+  }
+
   applyShowFrameEvent(ev: ShowFrameEvent) {
-    const emptyMirror =
-      ev.reset &&
-      (!ev.changes || Object.keys(ev.changes).length === 0) &&
-      (!ev.pyroActive || Object.keys(ev.pyroActive).length === 0) &&
-      (!ev.pyroCues || Object.keys(ev.pyroCues).length === 0)
+    const hasChanges = ev.changes !== undefined && hasAnyKey(ev.changes)
+    const hasPyroActive = ev.pyroActive !== undefined && hasAnyKey(ev.pyroActive)
+    const hasPyroCues = ev.pyroCues !== undefined && hasAnyKey(ev.pyroCues)
+    const emptyMirror = ev.reset && !hasChanges && !hasPyroActive && !hasPyroCues
     if (emptyMirror) {
       this.pyro.show()
       if (this.showModeActive) {
@@ -974,28 +1018,35 @@ export class StageRenderer {
     this.showModeActive = true
     this.setShowClock(ev.timeMs, ev.playing)
     if (ev.reset && !ev.playing) {
-      this.fixtureTransitions.clear()
+      this.clearAllTransitions()
     }
     let flowSigChanged = false
     if (ev.reset) {
       const next = ev.changes ?? {}
-      if (Object.keys(next).length !== this.showOverrides.size) {
-        flowSigChanged = true
-      } else {
-        for (const [id, st] of Object.entries(next)) {
+      let nextCount = 0
+      for (const id in next) {
+        if (!Object.prototype.hasOwnProperty.call(next, id)) continue
+        nextCount++
+        if (!flowSigChanged) {
           const prev = this.showOverrides.get(id)
-          if (!prev || prev.effect.flow !== st.effect.flow) {
+          if (!prev || prev.effect.flow !== next[id].effect.flow) {
             flowSigChanged = true
-            break
           }
         }
       }
+      if (nextCount !== this.showOverrides.size) {
+        flowSigChanged = true
+      }
       this.showOverrides.clear()
-      for (const [id, st] of Object.entries(next)) {
-        this.showOverrides.set(id, st)
+      for (const id in next) {
+        if (!Object.prototype.hasOwnProperty.call(next, id)) continue
+        this.showOverrides.set(id, next[id])
       }
     } else if (ev.changes) {
-      for (const [id, st] of Object.entries(ev.changes)) {
+      const changes = ev.changes
+      for (const id in changes) {
+        if (!Object.prototype.hasOwnProperty.call(changes, id)) continue
+        const st = changes[id]
         const prev = this.showOverrides.get(id)
         if (!prev || prev.effect.flow !== st.effect.flow) {
           flowSigChanged = true
@@ -1013,27 +1064,33 @@ export class StageRenderer {
     if (!overrides) {
       if (this.showModeActive) {
         this.showOverrides.clear()
-        this.fixtureTransitions.clear()
+        this.clearAllTransitions()
         this.showModeActive = false
         this.showClockPlaying = false
         this.recomputeFlowOrder()
       }
       return
     }
-    let flowSigChanged = !this.showModeActive || Object.keys(overrides).length !== this.showOverrides.size
-    if (!flowSigChanged) {
-      for (const [id, st] of Object.entries(overrides)) {
+    let flowSigChanged = !this.showModeActive
+    let nextCount = 0
+    for (const id in overrides) {
+      if (!Object.prototype.hasOwnProperty.call(overrides, id)) continue
+      nextCount++
+      if (!flowSigChanged) {
         const prev = this.showOverrides.get(id)
-        if (!prev || prev.effect.flow !== st.effect.flow) {
+        if (!prev || prev.effect.flow !== overrides[id].effect.flow) {
           flowSigChanged = true
-          break
         }
       }
     }
+    if (nextCount !== this.showOverrides.size) {
+      flowSigChanged = true
+    }
     this.showOverrides.clear()
     this.showModeActive = true
-    for (const [id, st] of Object.entries(overrides)) {
-      this.showOverrides.set(id, st)
+    for (const id in overrides) {
+      if (!Object.prototype.hasOwnProperty.call(overrides, id)) continue
+      this.showOverrides.set(id, overrides[id])
     }
     if (flowSigChanged) {
       this.recomputeFlowOrder()
@@ -1043,388 +1100,267 @@ export class StageRenderer {
   setOptimisticOverrides(overrides: Record<string, LightingState> | null) {
     this.optimisticOverrides.clear()
     if (overrides) {
-      for (const [id, st] of Object.entries(overrides)) {
-        this.optimisticOverrides.set(id, st)
+      for (const id in overrides) {
+        if (!Object.prototype.hasOwnProperty.call(overrides, id)) continue
+        this.optimisticOverrides.set(id, overrides[id])
       }
     }
     this.recomputeFlowOrder()
   }
 
   private clearFixtures() {
-    for (const inst of this.instances.values()) {
-      this.beamsGroup.remove(inst.beamGroup)
-      if (inst.spotBeam) (inst.spotBeam.material as THREE.Material).dispose()
-      if (inst.hitDisc) (inst.hitDisc.material as THREE.Material).dispose()
-      if (inst.laserSheetMesh) {
-        inst.laserSheetMesh.geometry.dispose()
-        ;(inst.laserSheetMesh.material as THREE.Material).dispose()
-      }
-      if (inst.rig) {
-        if (inst.rig.panelHaloMesh) {
-          inst.rig.panelHaloMesh.geometry.dispose()
-          ;(inst.rig.panelHaloMesh.material as THREE.Material).dispose()
-        }
-        for (const m of inst.rig.emissionMaterials) m.dispose()
-        for (const m of inst.rig.lensMaterials) m.dispose()
-        this.fixturesGroup.remove(inst.rig.root)
-      }
-      if (inst.selectionBox) {
-        this.fixturesGroup.remove(inst.selectionBox)
-        ;(inst.selectionBox.material as THREE.Material).dispose()
-      }
-    }
+    this.fixtureBatches.dispose()
+    this.selectionBatch.clear()
     this.instances.clear()
+    this.instancesList = []
+    this.selectedPositionsScratch.length = 0
     this.flowOrder.clear()
-    while (this.fixturesGroup.children.length > 0) {
-      this.fixturesGroup.remove(this.fixturesGroup.children[0])
-    }
-    while (this.beamsGroup.children.length > 0) {
-      this.beamsGroup.remove(this.beamsGroup.children[0])
-    }
-    this.beamsGroup.add(this.laserBatchMesh)
     this.laserBatchMesh.visible = false
+    this.laserBatchMesh.geometry.setDrawRange(0, 0)
+    this.laserSheetBatchMesh.visible = false
+    this.laserSheetBatchMesh.geometry.setDrawRange(0, 0)
   }
 
   private async rebuildFixtures() {
     const gen = ++this.generation
     this.clearFixtures()
 
+    type PendingItem =
+      | { kind: 'exported'; data: ExportedFixture }
+      | { kind: 'studio'; data: Fixture; ox: number; oy: number; oz: number }
+
+    const pending: PendingItem[] = []
+
     if (this.currentDoc) {
       this.syncPyroMarkers()
-      const tasks: Promise<void>[] = []
-      for (const f of this.currentDoc.fixtures) {
-        tasks.push(this.spawnExportedFixture(f, gen))
+      const list = this.currentDoc.fixtures
+      for (let i = 0; i < list.length; i++) {
+        pending.push({ kind: 'exported', data: list[i] })
       }
-      await Promise.all(tasks)
-      this.rebindLiveIds()
-      this.recomputeFlowOrder()
-      return
-    }
-
-    if (this.snapshot?.fixtures?.length) {
-      const list = this.snapshot.fixtures
-      let cx = 0, cy = 0, cz = 0
-      for (const f of list) {
+    } else if (this.snapshot?.fixtures?.length) {
+      const list =
+        this.pyroStageId && this.pyroStageId !== UNBOUND_PYRO_STAGE
+          ? this.snapshot.fixtures.filter((f) => f.stageId === this.pyroStageId)
+          : this.snapshot.fixtures
+      if (list.length === 0) {
+        this.syncPyroMarkers()
+        return
+      }
+      let cx = 0
+      let minY = Infinity
+      let cz = 0
+      for (let i = 0; i < list.length; i++) {
+        const f = list[i]
         cx += f.x
-        cy += f.y
+        if (f.y < minY) minY = f.y
         cz += f.z
       }
       cx = Math.round(cx / list.length)
-      cy = Math.round(Math.min(...list.map((f) => f.y)))
+      const cy = Math.round(minY)
       cz = Math.round(cz / list.length)
       this.sceneBoundsCenter.set(0, 2, 0)
       this.sceneRadius = 18
       this.studioOrigin.set(cx, cy, cz)
       this.syncPyroMarkers()
-      await Promise.all(list.map((f) => this.spawnStudioFixture(f, cx, cy, cz, gen)))
-      this.recomputeFlowOrder()
+      for (let i = 0; i < list.length; i++) {
+        pending.push({ kind: 'studio', data: list[i], ox: cx, oy: cy, oz: cz })
+      }
     } else {
       this.syncPyroMarkers()
+      return
     }
-  }
 
-  private async spawnExportedFixture(f: ExportedFixture, gen: number) {
-    const liveId = f.id || `${f.worldX},${f.worldY},${f.worldZ}`
-    const inst = this.makeInstance(
-      `${f.x},${f.y},${f.z}`,
-      liveId,
-      f.kind,
-      f.facing,
-      f.mount,
-      f.slot,
-      f.vertical,
-      f.x,
-      f.y,
-      f.z,
-      f.worldX,
-      f.worldY,
-      f.worldZ,
-      f.stageId ?? '',
-      f.group ?? '',
-      this.currentDoc?.dimension ?? '',
-      f.initialState ?? DEFAULT_FALLBACK_STATE,
+    if (pending.length === 0) return
+
+    // Load only the distinct (renderKind, templateKey) templates in parallel
+    const templateLoads = new Map<string, Promise<FixtureModelTemplate>>()
+    const itemTemplateKeys: string[] = new Array(pending.length)
+    for (let i = 0; i < pending.length; i++) {
+      const f = pending[i].data
+      const { templateKey } = getFixtureTemplateKey(f.kind, f.facing, f.mount)
+      itemTemplateKeys[i] = templateKey
+      if (!templateLoads.has(templateKey)) {
+        templateLoads.set(
+          templateKey,
+          loadFixtureTemplate(f.kind, f.facing, f.mount).catch(() => {
+            throw new Error(`Failed to load template ${templateKey}`)
+          }),
+        )
+      }
+    }
+
+    const loadedTemplates = new Map<string, FixtureModelTemplate>()
+    await Promise.all(
+      Array.from(templateLoads.entries()).map(async ([key, promise]) => {
+        try {
+          loadedTemplates.set(key, await promise)
+        } catch {
+          // Skip unavailable model templates cleanly
+        }
+      }),
     )
-    this.instances.set(inst.key, inst)
-    try {
-      const rig = await createPlacementNode(
-        f.kind,
-        f.facing,
-        f.mount,
-        f.slot,
-        f.vertical,
-        f.x,
-        f.y,
-        f.z,
+
+    if (this.disposed || gen !== this.generation) return
+
+    const descriptors: FixtureBatchDescriptor[] = []
+    const descInstances: FixtureInstance[] = []
+    const instancesList: FixtureInstance[] = []
+
+    for (let i = 0; i < pending.length; i++) {
+      const item = pending[i]
+      const f = item.data
+      const template = loadedTemplates.get(itemTemplateKeys[i])
+      const key =
+        item.kind === 'exported'
+          ? `${item.data.x},${item.data.y},${item.data.z}`
+          : item.data.id
+      const liveId =
+        item.kind === 'exported'
+          ? item.data.id || `${item.data.worldX},${item.data.worldY},${item.data.worldZ}`
+          : item.data.id
+      const bx = item.kind === 'exported' ? item.data.x : item.data.x - item.ox
+      const by = item.kind === 'exported' ? item.data.y : item.data.y - item.oy
+      const bz = item.kind === 'exported' ? item.data.z : item.data.z - item.oz
+      const worldX = item.kind === 'exported' ? item.data.worldX : item.data.x
+      const worldY = item.kind === 'exported' ? item.data.worldY : item.data.y
+      const worldZ = item.kind === 'exported' ? item.data.worldZ : item.data.z
+      const dimension =
+        item.kind === 'exported' ? this.currentDoc?.dimension ?? '' : item.data.dimension ?? ''
+      const fallbackState =
+        (item.kind === 'exported' ? item.data.initialState : item.data.state) ??
+        DEFAULT_FALLBACK_STATE
+      const followSuppressed = item.kind === 'studio' ? item.data.followSuppressed : false
+
+      const leafMatrix = new THREE.Matrix4()
+      computePlacementLeafMatrix(f.kind, f.facing, f.mount, f.slot, f.vertical, bx, by, bz, leafMatrix)
+
+      const pickBox = template
+        ? template.localPickBox.clone().applyMatrix4(leafMatrix)
+        : new THREE.Box3(
+            new THREE.Vector3(bx, by, bz),
+            new THREE.Vector3(bx + 1, by + 1, bz + 1),
+          )
+
+      const inst: FixtureInstance = {
+        key,
         liveId,
-      )
-      if (gen !== this.generation) return
-      inst.rig = rig
-      this.fixturesGroup.add(rig.root)
-      if (inst.selectionBox) {
-        inst.selectionBox.position.set(f.x + 0.5, f.y + 0.5, f.z + 0.5)
+        kind: f.kind,
+        facing: f.facing,
+        mount: f.mount,
+        slot: f.slot,
+        vertical: f.vertical,
+        bx,
+        by,
+        bz,
+        worldX,
+        worldY,
+        worldZ,
+        stageId: f.stageId ?? '',
+        group: f.group ?? '',
+        dimension,
+        followTarget: fallbackState.followTarget ?? '',
+        followSuppressed,
+        followSmooth: { initialized: false, pan: 0, tilt: 0, length: 24 },
+        fallbackState,
+        selectable: template ? template.selectable : !f.kind.startsWith('truss'),
+        neutralTilt: template?.neutralTilt ?? 0,
+        pickBox,
+        batchHandle: null,
+        headMatrix: leafMatrix.clone(),
+        transition: null,
+        fromState: cloneLightingState(fallbackState),
+        interpState: cloneLightingState(fallbackState),
+        lastLit: false,
+        lastLensColor: IDLE_LENS_HEX,
+        lastLensHidden: false,
+        lastArtPan: NaN,
+        lastArtTilt: NaN,
       }
-    } catch {
-      // Ignore
+      this.instances.set(inst.key, inst)
+      instancesList.push(inst)
+
+      if (template) {
+        const haloWorldMatrix = template.panelHalo
+          ? new THREE.Matrix4().multiplyMatrices(leafMatrix, template.panelHalo.localMatrix)
+          : null
+        descriptors.push({ template, leafMatrix, haloWorldMatrix })
+        descInstances.push(inst)
+      }
     }
+
+    this.instancesList = instancesList
+    const handles = this.fixtureBatches.build(descriptors)
+    for (let i = 0; i < handles.length; i++) {
+      descInstances[i].batchHandle = handles[i]
+    }
+
+    if (this.currentDoc) {
+      this.rebindLiveIds()
+    }
+    this.refreshSelectionBatch()
+    this.recomputeFlowOrder()
   }
 
-  private async spawnStudioFixture(f: Fixture, ox: number, oy: number, oz: number, gen: number) {
-    const rx = f.x - ox
-    const ry = f.y - oy
-    const rz = f.z - oz
-    const inst = this.makeInstance(
-      f.id,
-      f.id,
-      f.kind,
-      f.facing,
-      f.mount,
-      f.slot,
-      f.vertical,
-      rx,
-      ry,
-      rz,
-      f.x,
-      f.y,
-      f.z,
-      f.stageId ?? '',
-      f.group ?? '',
-      f.dimension ?? '',
-      f.state ?? DEFAULT_FALLBACK_STATE,
-      f.followSuppressed,
-    )
-    this.instances.set(inst.key, inst)
-    try {
-      const rig = await createPlacementNode(
-        f.kind,
-        f.facing,
-        f.mount,
-        f.slot,
-        f.vertical,
-        rx,
-        ry,
-        rz,
-        f.id,
-      )
-      if (gen !== this.generation) return
-      inst.rig = rig
-      this.fixturesGroup.add(rig.root)
-      if (inst.selectionBox) {
-        inst.selectionBox.position.set(rx + 0.5, ry + 0.5, rz + 0.5)
-      }
-    } catch {
-      // Ignore
-    }
-  }
-
-  private makeInstance(
-    key: string,
-    liveId: string,
-    kind: string,
-    facing: string,
-    mount: string,
-    slot: string,
-    vertical: boolean,
-    bx: number,
-    by: number,
-    bz: number,
-    worldX: number,
-    worldY: number,
-    worldZ: number,
-    stageId: string,
-    group: string,
-    dimension: string,
-    fallbackState: LightingState | null | undefined,
-    followSuppressed = false,
-  ): FixtureInstance {
-    const safeFallback = fallbackState ?? DEFAULT_FALLBACK_STATE
-    const beamGroup = new THREE.Group()
-    this.beamsGroup.add(beamGroup)
-
-    const selMat = new THREE.LineBasicMaterial({ color: stageColors.selection })
-    const selectionBox = new THREE.LineSegments(UNIT_BOX_EDGES, selMat)
-    selectionBox.position.set(bx + 0.5, by + 0.5, bz + 0.5)
-    selectionBox.visible = this.selectedIds.has(liveId)
-    this.fixturesGroup.add(selectionBox)
-
-    let spotBeam: THREE.Mesh | null = null
-    let spotUniforms: SpotBeamUniforms | null = null
-    let hitDisc: THREE.Mesh | null = null
-    let hitUniforms: HitSpotUniforms | null = null
-    let laserSheetMesh: THREE.Mesh | null = null
-    let laserSheetUniforms: HitSpotUniforms | null = null
-
-    if (kind === 'profile' || kind === 'follow') {
-      spotUniforms = {
-        uColor: { value: new THREE.Color(0xffffff) },
-        uBrightness: { value: 0 },
-        uAperture: { value: 0.09 },
-        uFarRadius: { value: 2.0 },
-        uHitDist: { value: 20.0 },
-        uMaxLength: { value: 24.0 },
-        uCosHalf: { value: 0.98 },
-        uSinHalf: { value: 0.14 },
-        uHasHit: { value: 0 },
-      }
-      const spotMat = new THREE.ShaderMaterial({
-        vertexShader: SPOT_VERT,
-        fragmentShader: SPOT_FRAG,
-        uniforms: spotUniforms,
-        transparent: true,
-        ...MC_ADDITIVE_BLEND,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-      spotBeam = new THREE.Mesh(BEAM_CONE_GEO, spotMat)
-      spotBeam.frustumCulled = false
-      spotBeam.visible = false
-      spotBeam.renderOrder = 5
-      beamGroup.add(spotBeam)
-
-      hitUniforms = {
-        uColor: { value: new THREE.Color(0xffffff) },
-        uBrightness: { value: 0 },
-      }
-      const dMat = new THREE.ShaderMaterial({
-        vertexShader: HIT_SPOT_VERT,
-        fragmentShader: HIT_SPOT_FRAG,
-        uniforms: hitUniforms,
-        transparent: true,
-        ...MC_ADDITIVE_BLEND,
-        depthWrite: false,
-        polygonOffset: true,
-        polygonOffsetFactor: -2,
-        polygonOffsetUnits: -4,
-        side: THREE.DoubleSide,
-      })
-      hitDisc = new THREE.Mesh(UNIT_RING_DISC, dMat)
-      hitDisc.visible = false
-      hitDisc.renderOrder = 6
-      beamGroup.add(hitDisc)
-    } else if (kind === 'laser') {
-      laserSheetUniforms = {
-        uColor: { value: new THREE.Color(0x00ff44) },
-        uBrightness: { value: 0 },
-      }
-      const sGeo = new THREE.BufferGeometry()
-      const sMat = new THREE.ShaderMaterial({
-        vertexShader: LASER_SHEET_VERT,
-        fragmentShader: LASER_SHEET_FRAG,
-        uniforms: laserSheetUniforms,
-        transparent: true,
-        ...MC_ADDITIVE_BLEND,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-      laserSheetMesh = new THREE.Mesh(sGeo, sMat)
-      laserSheetMesh.frustumCulled = false
-      laserSheetMesh.visible = false
-      laserSheetMesh.renderOrder = 5
-      beamGroup.add(laserSheetMesh)
-    }
-
-    return {
-      key,
-      liveId,
-      kind,
-      facing,
-      mount,
-      slot,
-      vertical,
-      bx,
-      by,
-      bz,
-      worldX,
-      worldY,
-      worldZ,
-      stageId,
-      group,
-      dimension,
-      followTarget: safeFallback.followTarget ?? '',
-      followSuppressed,
-      followSmooth: { initialized: false, pan: 0, tilt: 0, length: 24 },
-      fallbackState: safeFallback,
-      rig: null,
-      beamGroup,
-      selectionBox,
-      spotBeam,
-      spotUniforms,
-      hitDisc,
-      hitUniforms,
-      laserSheetMesh,
-      laserSheetUniforms,
-      sheetCap: 0,
-      sheetPos: new Float32Array(0),
-      sheetUv: new Float32Array(0),
-    }
-  }
-
-  private rebindLiveIds() {
-    if (!this.snapshot) return
-    const byWorldPos = new Map<string, Fixture>()
-    for (const f of this.snapshot.fixtures ?? []) {
-      byWorldPos.set(`${f.x},${f.y},${f.z}`, f)
-    }
-    for (const inst of this.instances.values()) {
-      const matched =
-        this.snapshotById.get(inst.liveId) ?? byWorldPos.get(`${inst.worldX},${inst.worldY},${inst.worldZ}`)
-      if (matched) {
-        inst.liveId = matched.id
-        inst.stageId = matched.stageId ?? inst.stageId
-        inst.group = matched.group ?? ''
-        inst.dimension = matched.dimension ?? inst.dimension
-        inst.followTarget = matched.state?.followTarget ?? inst.followTarget
-        inst.followSuppressed = matched.followSuppressed
-        if (inst.rig) {
-          for (const m of inst.rig.selectBoxes) {
-            m.userData.fixtureId = matched.id
+  private rebindLiveIds(): boolean {
+    if (!this.snapshot) return false
+    let byWorldPos: Map<string, Fixture> | null = null
+    let liveIdChanged = false
+    let flowMetaChanged = false
+    for (let i = 0; i < this.instancesList.length; i++) {
+      const inst = this.instancesList[i]
+      let matched = this.snapshotById.get(inst.liveId)
+      if (!matched) {
+        if (!byWorldPos) {
+          byWorldPos = new Map<string, Fixture>()
+          const fixtures = this.snapshot.fixtures ?? []
+          for (let j = 0; j < fixtures.length; j++) {
+            const f = fixtures[j]
+            byWorldPos.set(`${f.x},${f.y},${f.z}`, f)
           }
         }
-        if (inst.selectionBox) {
-          inst.selectionBox.visible = this.selectedIds.has(matched.id)
+        matched = byWorldPos.get(`${inst.worldX},${inst.worldY},${inst.worldZ}`)
+      }
+      if (matched) {
+        const nextStageId = matched.stageId ?? inst.stageId
+        const nextGroup = matched.group ?? ''
+        const nextDimension = matched.dimension ?? inst.dimension
+        if (inst.liveId !== matched.id) {
+          liveIdChanged = true
+          flowMetaChanged = true
+        } else if (
+          inst.stageId !== nextStageId ||
+          inst.group !== nextGroup ||
+          inst.dimension !== nextDimension
+        ) {
+          flowMetaChanged = true
         }
+        inst.liveId = matched.id
+        inst.stageId = nextStageId
+        inst.group = nextGroup
+        inst.dimension = nextDimension
+        inst.followTarget = matched.state?.followTarget ?? inst.followTarget
+        inst.followSuppressed = matched.followSuppressed
       }
     }
+    if (liveIdChanged) {
+      this.refreshSelectionBatch()
+    }
+    return flowMetaChanged
   }
 
   private resolveBaseState(inst: FixtureInstance): LightingState {
-    if (this.showModeActive && this.showOverrides.has(inst.liveId)) {
-      return this.showOverrides.get(inst.liveId)!
+    if (this.showModeActive) {
+      const sh = this.showOverrides.get(inst.liveId)
+      if (sh) return sh
     }
     const opt = this.optimisticOverrides.get(inst.liveId)
-    if (opt) {
-      return opt
-    }
+    if (opt) return opt
     const udp = this.udpStates.get(inst.liveId)
     const snap = this.snapshotById.get(inst.liveId)?.state
     if (udp && snap) {
       return udp.revision >= snap.revision ? udp : snap
     }
     return udp ?? snap ?? inst.fallbackState
-  }
-
-  private resolveState(inst: FixtureInstance): LightingState {
-    const base = this.resolveBaseState(inst)
-    const snapFixture = this.snapshotById.get(inst.liveId)
-    const snap = snapFixture?.state
-    const followTarget = base.followTarget ?? snap?.followTarget ?? inst.followTarget
-
-    let effect = base.effect
-    if (effect.flow && effect.flowCount <= 1) {
-      const udp = this.udpStates.get(inst.liveId)
-      if (udp && udp.effect.flow && udp.effect.flowCount > 1) {
-        effect = { ...effect, flowSlot: udp.effect.flowSlot, flowCount: udp.effect.flowCount }
-      } else {
-        const fo = this.flowOrder.get(inst.liveId)
-        if (fo && fo.count > 1) {
-          effect = { ...effect, flowSlot: fo.slot, flowCount: fo.count }
-        }
-      }
-    }
-
-    if (effect === base.effect && followTarget === base.followTarget) {
-      return base
-    }
-    return { ...base, followTarget, effect }
   }
 
   private emitLaserRibbon(
@@ -1479,15 +1415,19 @@ export class StageRenderer {
     }
   }
 
-  private sampleSmoothedState(id: string, raw: LightingState, nowPerf: number): LightingState {
-    let tr = this.fixtureTransitions.get(id)
+  private sampleSmoothedState(inst: FixtureInstance, raw: LightingState, nowPerf: number): LightingState {
+    let tr = inst.transition
     if (!tr) {
-      tr = { from: raw, target: raw, startPerf: nowPerf, durationMs: 0 }
-      this.fixtureTransitions.set(id, tr)
+      inst.transition = { from: raw, target: raw, startPerf: nowPerf, durationMs: 0, settled: true }
+      return raw
+    }
+    if (tr.target === raw && tr.settled) {
       return raw
     }
     if (tr.target !== raw && lightingVisualChanged(tr.target, raw)) {
-      const current = interpolateLighting(tr, nowPerf)
+      const current = tr.settled
+        ? tr.target
+        : interpolateLightingInto(tr, nowPerf, inst.interpState)
       const snap =
         tr.target.effect.holdStrobe !== raw.effect.holdStrobe ||
         raw.effect.instantSwitch ||
@@ -1497,10 +1437,28 @@ export class StageRenderer {
         : raw.effect.streamSmooth || (this.showModeActive && this.showClockPlaying)
           ? 65
           : 120
-      tr = { from: snap ? raw : current, target: raw, startPerf: nowPerf, durationMs }
-      this.fixtureTransitions.set(id, tr)
+      if (snap) {
+        tr.from = raw
+      } else {
+        copyLightingStateInto(inst.fromState, current)
+        tr.from = inst.fromState
+      }
+      tr.target = raw
+      tr.startPerf = nowPerf
+      tr.durationMs = durationMs
+      tr.settled = durationMs <= 0
+      if (tr.settled) return raw
     }
-    return interpolateLighting(tr, nowPerf)
+    if (tr.settled || tr.durationMs <= 0 || tr.from === tr.target) {
+      tr.settled = true
+      return tr.target
+    }
+    const elapsed = nowPerf - tr.startPerf
+    if (elapsed >= tr.durationMs) {
+      tr.settled = true
+      return tr.target
+    }
+    return interpolateLightingInto(tr, nowPerf, inst.interpState)
   }
 
   private updateFixturesAndBeams(nowServerMs: number, _dtSec: number): number {
@@ -1509,6 +1467,7 @@ export class StageRenderer {
     const tmpOrigin = this.tmpOrigin
     const tmpDir = this.tmpDir
     const tmpQuat = this.tmpQuat
+    const tmpBeamMat = this.tmpBeamMat
     const tmpMid = this.tmpMid
     const tmpFwd = this.tmpFwd
     const tmpRight = this.tmpRight
@@ -1516,76 +1475,111 @@ export class StageRenderer {
     const tmpSpanAxis = this.tmpSpanAxis
     const tmpRayDir = this.tmpRayDir
     const c = this.tmpColor
+    const out = this.scratchEval
+    const art = this.scratchArt
+    const batches = this.fixtureBatches
+    const beamsVisible = this.beamsVisible
 
     this.laserPosScratch.length = 0
     this.laserUvScratch.length = 0
     this.laserColScratch.length = 0
+    this.laserSheetPosScratch.length = 0
+    this.laserSheetUvScratch.length = 0
+    this.laserSheetColScratch.length = 0
 
-    for (const inst of this.instances.values()) {
-      const rawSt = this.resolveState(inst)
-      const st = this.sampleSmoothedState(inst.liveId, rawSt, nowPerf)
-      const out = evaluateEffect(st, nowServerMs)
-      const optics = this.opticsMap[inst.kind] ?? DEFAULT_OPTICS.profile
+    batches.beginFrame()
 
-      if (inst.rig) {
-        if (!inst.rig.fixed && inst.rig.panPivot && inst.rig.headPivot) {
-          const [artPan, artTilt] = computeArticulation(
-            inst.mount,
-            out.pan,
-            out.tilt,
-            inst.rig.neutralTilt,
-          )
-          inst.rig.panPivot.rotation.y = -artPan * (Math.PI / 180)
-          inst.rig.headPivot.rotation.x = artTilt * (Math.PI / 180)
-        }
-        const lit = out.brightness > 0.005
-        const isPanel = inst.kind === 'q7' || inst.kind === 'line'
-        for (const lMat of inst.rig.lensMaterials) {
-          lMat.color.setHex(lit ? out.color : 0x55595d)
-        }
-        for (const lm of inst.rig.lensMeshes) {
-          lm.visible = !isPanel || !lit
-        }
-        for (const eMat of inst.rig.emissionMaterials) {
-          if (!lit) {
-            eMat.opacity = 0
-          } else {
-            eMat.color.setHex(out.color)
-            if (isPanel) {
-              eMat.color.lerp(WHITE_COLOR, Math.min(0.45, out.brightness * 0.42))
-              eMat.opacity = Math.min(1, 0.25 + out.brightness * 0.75)
-            } else {
-              eMat.opacity = Math.min(1, 0.35 + out.brightness * 0.65)
-            }
-          }
-        }
-        for (const em of inst.rig.emissionMeshes) {
-          em.visible = lit
-        }
-        if (inst.rig.panelHaloMesh && inst.rig.panelHaloUniforms) {
-          if (lit && this.beamsVisible) {
-            inst.rig.panelHaloMesh.visible = true
-            inst.rig.panelHaloUniforms.uColor.value.setHex(out.color)
-            inst.rig.panelHaloUniforms.uPower.value = Math.min(1, out.brightness)
-          } else {
-            inst.rig.panelHaloMesh.visible = false
+    const list = this.instancesList
+    for (let i = 0; i < list.length; i++) {
+      const inst = list[i]
+      const rawSt = this.resolveBaseState(inst)
+      const st = this.sampleSmoothedState(inst, rawSt, nowPerf)
+
+      let flowSlotOverride: number | undefined
+      let flowCountOverride: number | undefined
+      if (st.effect.flow && st.effect.flowCount <= 1) {
+        const udp = this.udpStates.get(inst.liveId)
+        if (udp && udp.effect.flow && udp.effect.flowCount > 1) {
+          flowSlotOverride = udp.effect.flowSlot
+          flowCountOverride = udp.effect.flowCount
+        } else {
+          const fo = this.flowOrder.get(inst.liveId)
+          if (fo && fo.count > 1) {
+            flowSlotOverride = fo.slot
+            flowCountOverride = fo.count
           }
         }
       }
 
-      if (!this.beamsVisible || out.brightness <= 0.005) {
-        if (inst.spotBeam) inst.spotBeam.visible = false
-        if (inst.hitDisc) inst.hitDisc.visible = false
-        if (inst.laserSheetMesh) inst.laserSheetMesh.visible = false
+      evaluateEffectInto(st, nowServerMs, out, flowSlotOverride, flowCountOverride)
+      const lit = out.brightness > 0.005
+      const handle = inst.batchHandle
+
+      if (handle) {
+        if (handle.fixed) {
+          if (lit || inst.lastLit) {
+            if (handle.isPanel) {
+              if (lit) {
+                if (!inst.lastLensHidden) {
+                  batches.setFixedLens(handle, 0, true)
+                  inst.lastLensHidden = true
+                }
+                batches.pushFixedEmission(handle, out.color, out.brightness)
+                if (beamsVisible) {
+                  batches.pushPanelHalo(handle, out.color, Math.min(1, out.brightness))
+                }
+              } else {
+                batches.setFixedLens(handle, IDLE_LENS_HEX, false)
+                inst.lastLensHidden = false
+                inst.lastLensColor = IDLE_LENS_HEX
+              }
+            } else {
+              const targetLensColor = lit ? out.color : IDLE_LENS_HEX
+              if (inst.lastLensHidden || inst.lastLensColor !== targetLensColor) {
+                batches.setFixedLens(handle, targetLensColor, false)
+                inst.lastLensHidden = false
+                inst.lastLensColor = targetLensColor
+              }
+              if (lit) {
+                batches.pushFixedEmission(handle, out.color, out.brightness)
+              }
+            }
+            inst.lastLit = lit
+          }
+        } else {
+          computeArticulationInto(inst.mount, out.pan, out.tilt, inst.neutralTilt, art)
+          if (
+            Number.isNaN(inst.lastArtPan) ||
+            Math.abs(art.pan - inst.lastArtPan) > 1e-4 ||
+            Math.abs(art.tilt - inst.lastArtTilt) > 1e-4
+          ) {
+            batches.updateArticulatedPose(handle, art.pan, art.tilt, inst.headMatrix)
+            inst.lastArtPan = art.pan
+            inst.lastArtTilt = art.tilt
+          }
+          const targetLensColor = lit ? out.color : IDLE_LENS_HEX
+          if (inst.lastLensColor !== targetLensColor) {
+            batches.setArticulatedLensColor(handle, targetLensColor)
+            inst.lastLensColor = targetLensColor
+          }
+          if (lit) {
+            batches.pushArticulatedEmission(handle, inst.headMatrix, out.color, out.brightness)
+          }
+          inst.lastLit = lit
+        }
+      }
+
+      if (!beamsVisible || !lit) {
         continue
       }
 
-      c.setHex(out.color)
-
-      if ((inst.kind === 'profile' || inst.kind === 'follow') && inst.spotBeam && inst.spotUniforms) {
+      const kind = inst.kind
+      if (kind === 'profile' || kind === 'follow') {
         activeBeams++
+        const optics = this.opticsMap[kind] ?? DEFAULT_OPTICS.profile
+        c.setHex(out.color)
         computeEmitterWorldOrigin(
-          inst.kind,
+          kind,
           inst.facing,
           inst.mount,
           inst.bx,
@@ -1606,28 +1600,27 @@ export class StageRenderer {
           : out.brightness
 
         tmpQuat.setFromUnitVectors(UP_Y, tmpDir)
-        inst.spotBeam.visible = true
-        inst.spotBeam.position.copy(tmpOrigin)
-        inst.spotBeam.quaternion.copy(tmpQuat)
-
-        const u = inst.spotUniforms
-        u.uColor.value.copy(c)
-        u.uBrightness.value = beamBright
-        u.uAperture.value = aperture
-        u.uFarRadius.value = farRadius
-        u.uHitDist.value = maxLen
-        u.uMaxLength.value = maxLen
-        u.uCosHalf.value = Math.cos(halfRad)
-        u.uSinHalf.value = Math.sin(halfRad)
-        u.uHasHit.value = 0
-
-        if (inst.hitDisc) {
-          inst.hitDisc.visible = false
-        }
-      } else if (inst.kind === 'laser') {
+        tmpBeamMat.compose(tmpOrigin, tmpQuat, UNIT_SCALE)
+        batches.pushSpotBeam(
+          tmpBeamMat,
+          c.r,
+          c.g,
+          c.b,
+          beamBright,
+          aperture,
+          farRadius,
+          maxLen,
+          maxLen,
+          Math.cos(halfRad),
+          Math.sin(halfRad),
+          0,
+        )
+      } else if (kind === 'laser') {
         activeBeams++
+        const optics = this.opticsMap.laser ?? DEFAULT_OPTICS.profile
+        c.setHex(out.color)
         computeEmitterWorldOrigin(
-          inst.kind,
+          kind,
           inst.facing,
           inst.mount,
           inst.bx,
@@ -1665,15 +1658,15 @@ export class StageRenderer {
         }
 
         if (isSheet && count === 1) {
-          for (let i = 0; i < 2; i++) {
-            const theta = (i === 0 ? -1 : 1) * halfFan
+          for (let j = 0; j < 2; j++) {
+            const theta = (j === 0 ? -1 : 1) * halfFan
             tmpRayDir
               .copy(tmpFwd)
               .multiplyScalar(Math.cos(theta))
               .addScaledVector(tmpSpanAxis, Math.sin(theta))
               .normalize()
-            this.rayEndpointsScratch[i].copy(tmpOrigin).addScaledVector(tmpRayDir, maxLen)
-            this.rayDirsScratch[i].copy(tmpRayDir)
+            this.rayEndpointsScratch[j].copy(tmpOrigin).addScaledVector(tmpRayDir, maxLen)
+            this.rayDirsScratch[j].copy(tmpRayDir)
           }
           const centerEnd = tmpMid.copy(tmpOrigin).addScaledVector(tmpFwd, maxLen)
           const camDist = this.camera.position.distanceTo(tmpRayDir.copy(tmpOrigin).lerp(centerEnd, 0.5))
@@ -1681,17 +1674,17 @@ export class StageRenderer {
           const halfW = Math.max(baseHalfW, Math.min(0.22, camDist * 0.002))
           this.emitLaserRibbon(tmpOrigin, centerEnd, tmpFwd, halfW, false, c.r, c.g, c.b, bright * 0.82)
         } else {
-          for (let i = 0; i < count; i++) {
-            const frac = count === 1 ? 0 : (i / (count - 1)) * 2 - 1
+          for (let j = 0; j < count; j++) {
+            const frac = count === 1 ? 0 : (j / (count - 1)) * 2 - 1
             const theta = frac * halfFan
             tmpRayDir
               .copy(tmpFwd)
               .multiplyScalar(Math.cos(theta))
               .addScaledVector(tmpSpanAxis, Math.sin(theta))
               .normalize()
-            const end = this.rayEndpointsScratch[i]
+            const end = this.rayEndpointsScratch[j]
             end.copy(tmpOrigin).addScaledVector(tmpRayDir, maxLen)
-            this.rayDirsScratch[i].copy(tmpRayDir)
+            this.rayDirsScratch[j].copy(tmpRayDir)
 
             tmpMid.copy(tmpOrigin).lerp(end, 0.5)
             const camDist = this.camera.position.distanceTo(tmpMid)
@@ -1700,7 +1693,7 @@ export class StageRenderer {
               const halfW = Math.max(baseHalfW, Math.min(0.28, camDist * 0.0024))
               this.emitLaserRibbon(tmpOrigin, end, tmpRayDir, halfW, false, c.r, c.g, c.b, bright)
             } else {
-              const isEdge = i === 0 || i === count - 1
+              const isEdge = j === 0 || j === count - 1
               const baseHalfW = isEdge
                 ? Math.max(0.012, Math.min(0.35, out.thickness * 0.55))
                 : Math.max(0.01, Math.min(0.30, out.thickness * 0.45))
@@ -1723,51 +1716,44 @@ export class StageRenderer {
           }
         }
 
-        if (inst.laserSheetMesh && inst.laserSheetUniforms) {
-          if (isSheet) {
-            this.sheetVertsScratch.length = 0
-            this.sheetUvsScratch.length = 0
-            for (let i = 0; i < sheetSegPoints - 1; i++) {
-              const p1 = this.rayEndpointsScratch[i]
-              const p2 = this.rayEndpointsScratch[i + 1]
-              this.sheetVertsScratch.push(
-                tmpOrigin.x,
-                tmpOrigin.y,
-                tmpOrigin.z,
-                p1.x,
-                p1.y,
-                p1.z,
-                p2.x,
-                p2.y,
-                p2.z,
-              )
-              this.sheetUvsScratch.push(0, 0, 1, 0, 1, 1)
-            }
-            const vertCount = this.sheetVertsScratch.length / 3
-            const geo = inst.laserSheetMesh.geometry
-            if (vertCount > inst.sheetCap) {
-              inst.sheetCap = Math.max(96, vertCount)
-              inst.sheetPos = new Float32Array(inst.sheetCap * 3)
-              inst.sheetUv = new Float32Array(inst.sheetCap * 2)
-              geo.setAttribute('position', new THREE.BufferAttribute(inst.sheetPos, 3))
-              geo.setAttribute('uv', new THREE.BufferAttribute(inst.sheetUv, 2))
-            }
-            inst.sheetPos.set(this.sheetVertsScratch)
-            inst.sheetUv.set(this.sheetUvsScratch)
-            ;(geo.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true
-            ;(geo.getAttribute('uv') as THREE.BufferAttribute).needsUpdate = true
-            geo.setDrawRange(0, vertCount)
-            inst.laserSheetMesh.visible = true
-            inst.laserSheetUniforms.uColor.value.copy(c)
-            inst.laserSheetUniforms.uBrightness.value = bright
-          } else {
-            inst.laserSheetMesh.visible = false
+        if (isSheet) {
+          for (let j = 0; j < sheetSegPoints - 1; j++) {
+            const p1 = this.rayEndpointsScratch[j]
+            const p2 = this.rayEndpointsScratch[j + 1]
+            this.laserSheetPosScratch.push(
+              tmpOrigin.x,
+              tmpOrigin.y,
+              tmpOrigin.z,
+              p1.x,
+              p1.y,
+              p1.z,
+              p2.x,
+              p2.y,
+              p2.z,
+            )
+            this.laserSheetUvScratch.push(0, 0, 1, 0, 1, 1)
+            this.laserSheetColScratch.push(
+              c.r,
+              c.g,
+              c.b,
+              bright,
+              c.r,
+              c.g,
+              c.b,
+              bright,
+              c.r,
+              c.g,
+              c.b,
+              bright,
+            )
           }
         }
       }
     }
 
-    if (this.beamsVisible && this.laserPosScratch.length > 0) {
+    batches.endFrame()
+
+    if (beamsVisible && this.laserPosScratch.length > 0) {
       const vertCount = this.laserPosScratch.length / 3
       const geo = this.laserBatchMesh.geometry
       if (vertCount > this.laserCapacity) {
@@ -1775,20 +1761,56 @@ export class StageRenderer {
         this.laserPosArr = new Float32Array(this.laserCapacity * 3)
         this.laserUvArr = new Float32Array(this.laserCapacity * 2)
         this.laserColArr = new Float32Array(this.laserCapacity * 4)
-        geo.setAttribute('position', new THREE.BufferAttribute(this.laserPosArr, 3))
-        geo.setAttribute('uv', new THREE.BufferAttribute(this.laserUvArr, 2))
-        geo.setAttribute('aColor', new THREE.BufferAttribute(this.laserColArr, 4))
+        const pAttr = new THREE.BufferAttribute(this.laserPosArr, 3).setUsage(THREE.DynamicDrawUsage)
+        const uAttr = new THREE.BufferAttribute(this.laserUvArr, 2).setUsage(THREE.DynamicDrawUsage)
+        const cAttr = new THREE.BufferAttribute(this.laserColArr, 4).setUsage(THREE.DynamicDrawUsage)
+        geo.setAttribute('position', pAttr)
+        geo.setAttribute('uv', uAttr)
+        geo.setAttribute('aColor', cAttr)
       }
       this.laserPosArr.set(this.laserPosScratch)
       this.laserUvArr.set(this.laserUvScratch)
       this.laserColArr.set(this.laserColScratch)
-      ;(geo.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true
-      ;(geo.getAttribute('uv') as THREE.BufferAttribute).needsUpdate = true
-      ;(geo.getAttribute('aColor') as THREE.BufferAttribute).needsUpdate = true
+      flushAttrRange(geo.getAttribute('position') as THREE.BufferAttribute, vertCount)
+      flushAttrRange(geo.getAttribute('uv') as THREE.BufferAttribute, vertCount)
+      flushAttrRange(geo.getAttribute('aColor') as THREE.BufferAttribute, vertCount)
       geo.setDrawRange(0, vertCount)
       this.laserBatchMesh.visible = true
     } else {
       this.laserBatchMesh.visible = false
+    }
+
+    if (beamsVisible && this.laserSheetPosScratch.length > 0) {
+      const vertCount = this.laserSheetPosScratch.length / 3
+      const geo = this.laserSheetBatchMesh.geometry
+      if (vertCount > this.laserSheetCapacity) {
+        this.laserSheetCapacity = Math.max(512, Math.ceil(vertCount * 1.5))
+        this.laserSheetPosArr = new Float32Array(this.laserSheetCapacity * 3)
+        this.laserSheetUvArr = new Float32Array(this.laserSheetCapacity * 2)
+        this.laserSheetColArr = new Float32Array(this.laserSheetCapacity * 4)
+        const pAttr = new THREE.BufferAttribute(this.laserSheetPosArr, 3).setUsage(
+          THREE.DynamicDrawUsage,
+        )
+        const uAttr = new THREE.BufferAttribute(this.laserSheetUvArr, 2).setUsage(
+          THREE.DynamicDrawUsage,
+        )
+        const cAttr = new THREE.BufferAttribute(this.laserSheetColArr, 4).setUsage(
+          THREE.DynamicDrawUsage,
+        )
+        geo.setAttribute('position', pAttr)
+        geo.setAttribute('uv', uAttr)
+        geo.setAttribute('aColor', cAttr)
+      }
+      this.laserSheetPosArr.set(this.laserSheetPosScratch)
+      this.laserSheetUvArr.set(this.laserSheetUvScratch)
+      this.laserSheetColArr.set(this.laserSheetColScratch)
+      flushAttrRange(geo.getAttribute('position') as THREE.BufferAttribute, vertCount)
+      flushAttrRange(geo.getAttribute('uv') as THREE.BufferAttribute, vertCount)
+      flushAttrRange(geo.getAttribute('aColor') as THREE.BufferAttribute, vertCount)
+      geo.setDrawRange(0, vertCount)
+      this.laserSheetBatchMesh.visible = true
+    } else {
+      this.laserSheetBatchMesh.visible = false
     }
 
     return activeBeams
@@ -1825,11 +1847,11 @@ export class StageRenderer {
     if (!hasW && !hasS && !hasD && !hasA && !hasE && !hasDown) return
 
     const speed = Math.max(6, this.distance * 0.65) * dtSec
-    const forward = new THREE.Vector3()
+    const forward = this.tmpCamFwd
     this.camera.getWorldDirection(forward)
     forward.y = 0
     if (forward.lengthSq() > 1e-6) forward.normalize()
-    const right = new THREE.Vector3().crossVectors(forward, UP_Y).normalize()
+    const right = this.tmpCamRight.crossVectors(forward, UP_Y).normalize()
 
     if (hasW) this.desiredTarget.addScaledVector(forward, speed)
     if (hasS) this.desiredTarget.addScaledVector(forward, -speed)
@@ -1838,6 +1860,42 @@ export class StageRenderer {
     if (hasE) this.desiredTarget.y += speed
     if (hasDown) this.desiredTarget.y -= speed
     this.cameraDirty = true
+  }
+
+  private adjustAdaptiveDpr(activeBeams: number) {
+    if (this.currentFps < 38) {
+      this.lowFpsStreak++
+      this.highFpsStreak = 0
+      if (this.lowFpsStreak >= 2) {
+        this.lowFpsStreak = 0
+        let next = this.currentDpr
+        if (this.currentDpr > 1.25) next = 1.25
+        else if (this.currentDpr > 1.0) next = 1.0
+        else if (this.currentDpr > 0.85 && this.currentFps < 24 && activeBeams > 60) next = 0.85
+        if (next < this.currentDpr) {
+          this.currentDpr = next
+          this.renderer.setPixelRatio(this.currentDpr)
+          this.syncSize()
+        }
+      }
+    } else if (this.currentFps >= 55 && this.currentDpr < this.baseMaxDpr) {
+      this.highFpsStreak++
+      this.lowFpsStreak = 0
+      if (this.highFpsStreak >= 6) {
+        this.highFpsStreak = 0
+        let next = this.baseMaxDpr
+        if (this.currentDpr < 1.0) next = 1.0
+        else if (this.currentDpr < 1.25) next = Math.min(this.baseMaxDpr, 1.25)
+        if (next > this.currentDpr) {
+          this.currentDpr = next
+          this.renderer.setPixelRatio(this.currentDpr)
+          this.syncSize()
+        }
+      }
+    } else {
+      this.lowFpsStreak = 0
+      this.highFpsStreak = 0
+    }
   }
 
   private loop = () => {
@@ -1872,11 +1930,12 @@ export class StageRenderer {
       this.fpsFrames = 0
       this.fpsAccum = 0
       this.telemetryTimer = now
+      this.adjustAdaptiveDpr(activeBeams)
       this.onTelemetryCb?.({
         fps: this.currentFps,
         drawCalls: this.renderer.info.render.calls,
         activeBeams,
-        fixtureCount: this.instances.size,
+        fixtureCount: this.instancesList.length,
         blockCount: 0,
       })
     }
@@ -1945,10 +2004,10 @@ export class StageRenderer {
         this.cameraDirty = true
       } else if (this.dragging === 'pan') {
         const panScale = this.distance * 0.0014
-        const fwd = new THREE.Vector3()
+        const fwd = this.tmpCamFwd
         this.camera.getWorldDirection(fwd)
-        const right = new THREE.Vector3().crossVectors(fwd, UP_Y).normalize()
-        const camUp = new THREE.Vector3().crossVectors(right, fwd).normalize()
+        const right = this.tmpCamRight.crossVectors(fwd, UP_Y).normalize()
+        const camUp = this.tmpCamUp.crossVectors(right, fwd).normalize()
         this.desiredTarget.addScaledVector(right, -dx * panScale)
         this.desiredTarget.addScaledVector(camUp, dy * panScale)
         this.cameraDirty = true
@@ -2076,29 +2135,46 @@ export class StageRenderer {
 
   private pickFixtureAt(clientX: number, clientY: number, additive: boolean) {
     const rect = this.renderer.domElement.getBoundingClientRect()
-    const ndc = new THREE.Vector2(
+    this.tmpNdc.set(
       ((clientX - rect.left) / rect.width) * 2 - 1,
       -((clientY - rect.top) / rect.height) * 2 + 1,
     )
-    this.raycaster.setFromCamera(ndc, this.camera)
-    const targets: THREE.Object3D[] = []
-    for (const inst of this.instances.values()) {
-      if (inst.rig) targets.push(...inst.rig.selectBoxes)
-    }
+    this.raycaster.setFromCamera(this.tmpNdc, this.camera)
+    const ray = this.raycaster.ray
+
+    let bestPyroId = ''
+    let bestPyroDistSq = Infinity
     const markers = this.pyro.pickTargets
-    targets.push(...markers)
-    const hits = this.raycaster.intersectObjects(targets, false)
-    if (hits.length > 0) {
-      const hit = hits[0]
-      const pyroId = hit.object.userData.pyroId as string | undefined
-      if (pyroId) {
-        this.onSelectPyro?.(pyroId, additive)
-        return
+    if (markers.length > 0) {
+      const pyroHits = this.raycaster.intersectObjects(markers, false)
+      if (pyroHits.length > 0) {
+        const id = pyroHits[0].object.userData.pyroId as string | undefined
+        if (id) {
+          bestPyroId = id
+          bestPyroDistSq = pyroHits[0].distance * pyroHits[0].distance
+        }
       }
-      const id = hits[0].object.userData.fixtureId as string | undefined
-      if (id) {
-        this.onSelectCb?.(id, additive)
+    }
+
+    let bestFixtureId = ''
+    let bestFixtureDistSq = bestPyroDistSq
+    const list = this.instancesList
+    for (let i = 0; i < list.length; i++) {
+      const inst = list[i]
+      if (!inst.selectable || !inst.liveId) continue
+      const hit = ray.intersectBox(inst.pickBox, this.tmpHitPt)
+      if (!hit) continue
+      const distSq = hit.distanceToSquared(ray.origin)
+      if (distSq < bestFixtureDistSq) {
+        bestFixtureDistSq = distSq
+        bestFixtureId = inst.liveId
       }
+    }
+
+    if (bestFixtureId) {
+      this.onSelectCb?.(bestFixtureId, additive)
+    } else if (bestPyroId) {
+      this.onSelectPyro?.(bestPyroId, additive)
     } else if (!additive) {
       this.onSelectCb?.('', false)
     }
@@ -2108,10 +2184,12 @@ export class StageRenderer {
     const rect = this.renderer.domElement.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return []
     this.camera.updateMatrixWorld()
-    const proj = new THREE.Vector3()
+    const proj = this.tmpProj
     const hits = new Set<string>()
-    for (const inst of this.instances.values()) {
-      if (!inst.liveId) continue
+    const list = this.instancesList
+    for (let i = 0; i < list.length; i++) {
+      const inst = list[i]
+      if (!inst.liveId || !inst.selectable) continue
       proj.set(inst.bx + 0.5, inst.by + 0.5, inst.bz + 0.5).project(this.camera)
       if (proj.z < -1 || proj.z > 1) continue
       const sx = (proj.x * 0.5 + 0.5) * rect.width
@@ -2189,13 +2267,23 @@ export class StageRenderer {
     this.cleanupListeners()
     this.pyro.dispose()
     this.clearFixtures()
+    this.selectionBatch.dispose()
     this.laserBatchMesh.geometry.dispose()
     ;(this.laserBatchMesh.material as THREE.Material).dispose()
+    this.laserSheetBatchMesh.geometry.dispose()
+    ;(this.laserSheetBatchMesh.material as THREE.Material).dispose()
     this.renderer.dispose()
     if (this.renderer.domElement.parentElement === this.container) {
       this.container.removeChild(this.renderer.domElement)
     }
   }
+}
+
+function hasAnyKey(obj: object): boolean {
+  for (const k in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, k)) return true
+  }
+  return false
 }
 
 function wrap180Deg(deg: number): number {
@@ -2237,9 +2325,10 @@ function lightingVisualChanged(a: LightingState, b: LightingState): boolean {
   return false
 }
 
-function interpolateLighting(
-  tr: { from: LightingState; target: LightingState; startPerf: number; durationMs: number },
+function interpolateLightingInto(
+  tr: FixtureTransition,
   nowPerf: number,
+  out: LightingState,
 ): LightingState {
   const { from, target: to, startPerf, durationMs } = tr
   if (durationMs <= 0 || from === to) return to
@@ -2265,24 +2354,43 @@ function interpolateLighting(
   } else if (toI <= 0.001 && fromI > 0.001) {
     color = from.color
   } else {
-    const r = Math.max(0, Math.min(255, Math.round(((from.color >> 16) & 255) + (((to.color >> 16) & 255) - ((from.color >> 16) & 255)) * t)))
-    const g = Math.max(0, Math.min(255, Math.round(((from.color >> 8) & 255) + (((to.color >> 8) & 255) - ((from.color >> 8) & 255)) * t)))
-    const b = Math.max(0, Math.min(255, Math.round((from.color & 255) + ((to.color & 255) - (from.color & 255)) * t)))
+    const r = Math.max(
+      0,
+      Math.min(
+        255,
+        Math.round(((from.color >> 16) & 255) + (((to.color >> 16) & 255) - ((from.color >> 16) & 255)) * t),
+      ),
+    )
+    const g = Math.max(
+      0,
+      Math.min(
+        255,
+        Math.round(((from.color >> 8) & 255) + (((to.color >> 8) & 255) - ((from.color >> 8) & 255)) * t),
+      ),
+    )
+    const b = Math.max(
+      0,
+      Math.min(255, Math.round((from.color & 255) + ((to.color & 255) - (from.color & 255)) * t)),
+    )
     color = (r << 16) | (g << 8) | b
   }
   const intensity = fromI + (toI - fromI) * t
   const enabled = (from.enabled || to.enabled) && (intensity > 0.0005 || to.effect.holdStrobe)
-  return {
-    ...to,
-    enabled,
-    color,
-    intensity,
-    pan: lerpAngle180(from.pan, to.pan, t),
-    tilt: from.tilt + (to.tilt - from.tilt) * t,
-    angle: from.angle + (to.angle - from.angle) * t,
-    length: from.length + (to.length - from.length) * t,
-    fanAngle: from.fanAngle + (to.fanAngle - from.fanAngle) * t,
-    fanRoll: from.fanRoll + (to.fanRoll - from.fanRoll) * t,
-    thickness: from.thickness + (to.thickness - from.thickness) * t,
-  }
+
+  out.enabled = enabled
+  out.color = color
+  out.intensity = intensity
+  out.pan = lerpAngle180(from.pan, to.pan, t)
+  out.tilt = from.tilt + (to.tilt - from.tilt) * t
+  out.angle = from.angle + (to.angle - from.angle) * t
+  out.length = from.length + (to.length - from.length) * t
+  out.beamCount = to.beamCount
+  out.fanAngle = from.fanAngle + (to.fanAngle - from.fanAngle) * t
+  out.fanRoll = from.fanRoll + (to.fanRoll - from.fanRoll) * t
+  out.thickness = from.thickness + (to.thickness - from.thickness) * t
+  out.laserSheet = to.laserSheet
+  out.effect = to.effect
+  out.revision = to.revision
+  out.followTarget = to.followTarget
+  return out
 }

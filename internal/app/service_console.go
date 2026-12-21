@@ -39,6 +39,10 @@ func (s *ConsoleService) GetSnapshot(_ context.Context) *protocol.Snapshot {
 	return s.ws.Snapshot()
 }
 
+func (s *ConsoleService) GetUdpSnapshot(_ context.Context) *protocol.UdpFramePayload {
+	return s.ws.UdpSnapshot()
+}
+
 func (s *ConsoleService) SendOp(_ context.Context, op string, data any) (protocol.CommandResult, error) {
 	switch op {
 	case "fixture.patch", "fixture.holdStrobe", "controller.groupDelay", "controller.carousel",

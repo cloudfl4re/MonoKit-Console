@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronRight, Copy, Diamond, GripVertical, Plus, RotateCcw } from 'lucide-react'
 import { COPY } from '../copy/strings'
 import {
@@ -11,6 +11,45 @@ import type { CuePatch, PlayerPos } from '../types/monokit'
 import { ColorSquarePicker } from './ColorSquarePicker'
 import { RulerSlider } from './RulerSlider'
 import { PyroStagingPanel, type PyroStagingProps } from './PyroStagingPanel'
+import { VirtualizedFixtureList } from './VirtualizedFixtureList'
+
+type StagingSidebarItem =
+  | {
+      type: 'group'
+      name: string
+      members: ShowFixtureItem[]
+      collapsed: boolean
+      allGrp: boolean
+      someGrp: boolean
+    }
+  | {
+      type: 'fixture'
+      fixture: ShowFixtureItem
+    }
+
+const StagingFixtureRow = memo(function StagingFixtureRow({
+  fixture,
+  selected,
+  onToggle,
+}: {
+  fixture: ShowFixtureItem
+  selected: boolean
+  onToggle: (id: string) => void
+}) {
+  return (
+    <label className={`mk-fixture-item ${selected ? 'selected' : ''}`}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+        <input type="checkbox" checked={selected} onChange={() => onToggle(fixture.id)} />
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {fixture.name}
+        </span>
+      </div>
+      <span className="tabular" style={{ fontSize: 11, color: 'var(--mk-secondary)', whiteSpace: 'nowrap' }}>
+        {fixture.x}, {fixture.y}, {fixture.z}
+      </span>
+    </label>
+  )
+})
 
 export interface ElementKeyframeControls {
   clipId: string
@@ -169,13 +208,19 @@ const LightingStagingPanel = memo(function LightingStagingPanel({
     }
   }, [kindFixtures])
 
-  const toggleOne = (id: string) => {
-    if (selectedSet.has(id)) {
-      onSelectedIdsChange(selectedIds.filter((x) => x !== id))
+  const selectedIdsRef = useRef(selectedIds)
+  selectedIdsRef.current = selectedIds
+  const onSelectedIdsChangeRef = useRef(onSelectedIdsChange)
+  onSelectedIdsChangeRef.current = onSelectedIdsChange
+
+  const toggleOne = useCallback((id: string) => {
+    const cur = selectedIdsRef.current
+    if (cur.includes(id)) {
+      onSelectedIdsChangeRef.current(cur.filter((x) => x !== id))
     } else {
-      onSelectedIdsChange([...selectedIds, id])
+      onSelectedIdsChangeRef.current([...cur, id])
     }
-  }
+  }, [])
 
   const toggleAllKind = () => {
     const kindIds = kindFixtures.map((f) => f.id)
@@ -217,17 +262,82 @@ const LightingStagingPanel = memo(function LightingStagingPanel({
       ? { background: 'linear-gradient(135deg, #ff4e50, #f9d423, #22d3ee, #a855f7)' }
       : { background: draft.enabled === false ? 'var(--mk-key)' : hexColor }
 
-  const renderFixtureRow = (f: ShowFixtureItem) => (
-    <label key={f.id} className={`mk-fixture-item ${selectedSet.has(f.id) ? 'selected' : ''}`}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-        <input type="checkbox" checked={selectedSet.has(f.id)} onChange={() => toggleOne(f.id)} />
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name}</span>
-      </div>
-      <span className="tabular" style={{ fontSize: 11, color: 'var(--mk-secondary)', whiteSpace: 'nowrap' }}>
-        {f.x}, {f.y}, {f.z}
-      </span>
-    </label>
-  )
+  const sidebarItems = useMemo<StagingSidebarItem[]>(() => {
+    const out: StagingSidebarItem[] = []
+    for (let i = 0; i < grouped.groupNames.length; i++) {
+      const gName = grouped.groupNames[i]
+      const members = grouped.groupsMap.get(gName) ?? []
+      const collapsed = !!collapsedGroups[gName]
+      let selectedCount = 0
+      for (let j = 0; j < members.length; j++) {
+        if (selectedSet.has(members[j].id)) selectedCount++
+      }
+      const allGrp = members.length > 0 && selectedCount === members.length
+      const someGrp = selectedCount > 0 && selectedCount < members.length
+      out.push({ type: 'group', name: gName, members, collapsed, allGrp, someGrp })
+      if (!collapsed) {
+        for (let j = 0; j < members.length; j++) {
+          out.push({ type: 'fixture', fixture: members[j] })
+        }
+      }
+    }
+    for (let i = 0; i < grouped.ungrouped.length; i++) {
+      out.push({ type: 'fixture', fixture: grouped.ungrouped[i] })
+    }
+    return out
+  }, [grouped, collapsedGroups, selectedSet])
+
+  const renderSidebarItem = (item: StagingSidebarItem) => {
+    if (item.type === 'group') {
+      const { name: gName, members, collapsed, allGrp, someGrp } = item
+      const toggleGroup = () => {
+        const next = new Set(selectedIdsRef.current)
+        if (allGrp) members.forEach((m) => next.delete(m.id))
+        else members.forEach((m) => next.add(m.id))
+        onSelectedIdsChangeRef.current(Array.from(next))
+      }
+      return (
+        <div className={`mk-group-header ${allGrp ? 'all-selected' : ''}`}>
+          <input
+            ref={(el) => {
+              if (el) el.indeterminate = someGrp
+            }}
+            type="checkbox"
+            aria-label={gName}
+            checked={allGrp}
+            onChange={toggleGroup}
+          />
+          <button
+            type="button"
+            className="mk-group-toggle"
+            aria-label={collapsed ? '展开分组' : '收起分组'}
+            onClick={() =>
+              setCollapsedGroups((p) => ({ ...p, [gName]: !p[gName] }))
+            }
+          >
+            <ChevronRight size={13} strokeWidth={1.75} className={`mk-chevron ${collapsed ? '' : 'open'}`} />
+          </button>
+          <button
+            type="button"
+            className="mk-group-label"
+            onClick={toggleGroup}
+          >
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {gName}
+            </span>
+            <span className="mk-group-count tabular">{members.length}</span>
+          </button>
+        </div>
+      )
+    }
+    return (
+      <StagingFixtureRow
+        fixture={item.fixture}
+        selected={selectedSet.has(item.fixture.id)}
+        onToggle={toggleOne}
+      />
+    )
+  }
 
   const renderKfBtn = (keys: readonly CuePatchKey[], label: string) => {
     if (!elementKeyframes) return null
@@ -297,69 +407,18 @@ const LightingStagingPanel = memo(function LightingStagingPanel({
           </span>
         </div>
 
-        <div className="mk-sidebar-scroll">
-          {fixtures.length === 0 && (
+        <VirtualizedFixtureList
+          className="mk-sidebar-scroll"
+          items={sidebarItems}
+          rowHeight={36}
+          getKey={(item) => (item.type === 'group' ? `grp:${item.name}` : item.fixture.id)}
+          emptyState={
             <div style={{ padding: 10, fontSize: 11.5, color: 'var(--text-muted)' }}>
               无灯具
             </div>
-          )}
-
-          {grouped.groupNames.map((gName) => {
-            const members = grouped.groupsMap.get(gName) ?? []
-            const collapsed = !!collapsedGroups[gName]
-            const selectedCount = members.filter((f) => selectedSet.has(f.id)).length
-            const allGrp = members.length > 0 && selectedCount === members.length
-            const someGrp = selectedCount > 0 && selectedCount < members.length
-            const toggleGroup = () => {
-              const next = new Set(selectedIds)
-              if (allGrp) members.forEach((m) => next.delete(m.id))
-              else members.forEach((m) => next.add(m.id))
-              onSelectedIdsChange(Array.from(next))
-            }
-            return (
-              <div key={gName} className="mk-group-block">
-                <div className={`mk-group-header ${allGrp ? 'all-selected' : ''}`}>
-                  <input
-                    ref={(el) => {
-                      if (el) el.indeterminate = someGrp
-                    }}
-                    type="checkbox"
-                    aria-label={gName}
-                    checked={allGrp}
-                    onChange={toggleGroup}
-                  />
-                  <button
-                    type="button"
-                    className="mk-group-toggle"
-                    aria-label={collapsed ? '展开分组' : '收起分组'}
-                    onClick={() =>
-                      setCollapsedGroups((p) => ({ ...p, [gName]: !p[gName] }))
-                    }
-                  >
-                    <ChevronRight size={13} strokeWidth={1.75} className={`mk-chevron ${collapsed ? '' : 'open'}`} />
-                  </button>
-                  <button
-                    type="button"
-                    className="mk-group-label"
-                    onClick={toggleGroup}
-                  >
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {gName}
-                    </span>
-                    <span className="mk-group-count tabular">{members.length}</span>
-                  </button>
-                </div>
-                <div className={`mk-accordion ${collapsed ? 'collapsed' : ''}`}>
-                  <div className="mk-accordion-inner">
-                    {members.map(renderFixtureRow)}
-                  </div>
-                </div>
-              </div>
-            )
-          })}
-
-          {grouped.ungrouped.map(renderFixtureRow)}
-        </div>
+          }
+          renderItem={renderSidebarItem}
+        />
       </div>
 
       {/* Right: Staging State Editor + Drag Card */}

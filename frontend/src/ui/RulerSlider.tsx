@@ -1,4 +1,13 @@
-import { forwardRef, type CSSProperties, type KeyboardEventHandler, type MouseEventHandler, type PointerEventHandler, type ReactNode } from 'react'
+import {
+  forwardRef,
+  useLayoutEffect,
+  useRef,
+  type CSSProperties,
+  type KeyboardEventHandler,
+  type MouseEventHandler,
+  type PointerEventHandler,
+  type ReactNode,
+} from 'react'
 
 type RulerSliderProps = {
   min: number
@@ -14,6 +23,7 @@ type RulerSliderProps = {
   className?: string
   title?: string
   onPointerDown?: PointerEventHandler<HTMLInputElement>
+  onPointerUp?: PointerEventHandler<HTMLInputElement>
   onMouseUp?: MouseEventHandler<HTMLInputElement>
   onKeyUp?: KeyboardEventHandler<HTMLInputElement>
 } & ({ value: number; defaultValue?: never } | { value?: never; defaultValue: number })
@@ -29,14 +39,57 @@ export function setRulerValue(input: HTMLInputElement, value: number) {
 }
 
 export const RulerSlider = forwardRef<HTMLInputElement, RulerSliderProps>(function RulerSlider(
-  { min, max, step, value, defaultValue, onChange, label, valueText, disabled, ticks = 25,
-    compact, rightSlot, className, title, onPointerDown, onMouseUp, onKeyUp },
+  {
+    min,
+    max,
+    step,
+    value,
+    defaultValue,
+    onChange,
+    label,
+    valueText,
+    disabled,
+    ticks = 25,
+    compact,
+    rightSlot,
+    className,
+    title,
+    onPointerDown,
+    onPointerUp,
+    onMouseUp,
+    onKeyUp,
+  },
   ref,
 ) {
-  const style = {
-    '--mk-position': position(value ?? defaultValue, min, max),
-    '--mk-tick-gap': `${100 / Math.max(1, ticks - 1)}%`,
-  } as CSSProperties
+  const sliderRef = useRef<HTMLDivElement | null>(null)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const controlled = value !== undefined
+
+  const assignInputRef = (el: HTMLInputElement | null) => {
+    inputRef.current = el
+    if (typeof ref === 'function') ref(el)
+    else if (ref) ref.current = el
+  }
+
+  // For uncontrolled sliders (like the timeline scrubber), manage --mk-position imperatively
+  // so parent re-renders never clobber live playhead/drag updates back to stale defaultValue.
+  useLayoutEffect(() => {
+    if (controlled) return
+    const slider = sliderRef.current
+    const input = inputRef.current
+    if (!slider || !input) return
+    const curVal = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : (defaultValue ?? min)
+    slider.style.setProperty('--mk-position', position(curVal, min, max))
+  }, [controlled, min, max])
+
+  const style: CSSProperties = controlled
+    ? ({
+        '--mk-position': position(value, min, max),
+        '--mk-tick-gap': `${100 / Math.max(1, ticks - 1)}%`,
+      } as CSSProperties)
+    : ({
+        '--mk-tick-gap': `${100 / Math.max(1, ticks - 1)}%`,
+      } as CSSProperties)
 
   return (
     <div className={`mk-ruler${compact ? ' compact' : ''}${className ? ' ' + className : ''}`}>
@@ -47,11 +100,11 @@ export const RulerSlider = forwardRef<HTMLInputElement, RulerSliderProps>(functi
           {rightSlot}
         </div>
       )}
-      <div className="mk-ruler-slider" style={style}>
+      <div ref={sliderRef} className="mk-ruler-slider" style={style}>
         <span className="mk-ruler-scale" aria-hidden="true" />
         <span className="mk-ruler-needle" aria-hidden="true" />
         <input
-          ref={ref}
+          ref={assignInputRef}
           type="range"
           className="mk-ruler-native"
           min={min}
@@ -65,10 +118,11 @@ export const RulerSlider = forwardRef<HTMLInputElement, RulerSliderProps>(functi
           title={title}
           onChange={(event) => {
             const input = event.currentTarget
-            if (value == null) setRulerValue(input, input.valueAsNumber)
+            if (!controlled) setRulerValue(input, input.valueAsNumber)
             onChange(input.valueAsNumber)
           }}
           onPointerDown={onPointerDown}
+          onPointerUp={onPointerUp}
           onMouseUp={onMouseUp}
           onKeyUp={onKeyUp}
         />

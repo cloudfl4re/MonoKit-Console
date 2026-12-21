@@ -74,7 +74,43 @@ export function hsvToRgb(hDeg: number, s: number, v: number): number {
   return (ri << 16) | (gi << 8) | bi
 }
 
-export function evaluateEffect(state: LightingState, timeMs: number): EvaluatedOutput {
+export function createEvaluatedOutput(): EvaluatedOutput {
+  return {
+    color: 0xffffff,
+    brightness: 0,
+    pan: 0,
+    tilt: 0,
+    angle: 16,
+    length: 22,
+    beamCount: 7,
+    fanAngle: 60,
+    fanRoll: 0,
+    thickness: 0.055,
+    laserSheet: false,
+    flow: false,
+  }
+}
+
+export function isEffectTimeVarying(state: LightingState): boolean {
+  const e = state.effect
+  return Boolean(
+    e.strobe ||
+      e.holdStrobe ||
+      e.carouselCount > 0 ||
+      e.breathe ||
+      e.flow ||
+      e.colorMode === 'HSV_GRADIENT' ||
+      (e.movement && e.movement !== 'STATIC'),
+  )
+}
+
+export function evaluateEffectInto(
+  state: LightingState,
+  timeMs: number,
+  out: EvaluatedOutput,
+  flowSlotOverride?: number,
+  flowCountOverride?: number,
+): EvaluatedOutput {
   const effect = state.effect
   const ticks = (timeMs - EPOCH_MS) / 50.0
   const effTick = ticks + (effect.delayTicks || 0)
@@ -101,12 +137,20 @@ export function evaluateEffect(state: LightingState, timeMs: number): EvaluatedO
     brightness *= 0.06 + 0.94 * smooth
   }
 
+  const useFlowOverride =
+    effect.flow &&
+    effect.flowCount <= 1 &&
+    flowSlotOverride !== undefined &&
+    flowCountOverride !== undefined
+  const flowCount = useFlowOverride ? flowCountOverride : effect.flowCount
+  const flowSlot = useFlowOverride ? flowSlotOverride : effect.flowSlot
+
   let flowPos = 0
   let flowPeriod = 5.0
-  const hasFlowRow = effect.flow && effect.flowCount > 1
+  const hasFlowRow = effect.flow && flowCount > 1
   if (hasFlowRow) {
-    const n = effect.flowCount
-    const slot = clamp(effect.flowSlot, 0, n - 1)
+    const n = flowCount
+    const slot = clamp(flowSlot, 0, n - 1)
     const lit = clamp(effect.flowWidth, 1.0, 12.0)
     const gap = clamp(effect.flowGap, 0.5, 12.0)
     flowPeriod = lit + gap
@@ -152,7 +196,7 @@ export function evaluateEffect(state: LightingState, timeMs: number): EvaluatedO
   if (effect.colorMode === 'HSV_GRADIENT') {
     let spatialOffset = 0
     if (hasFlowRow) {
-      const span = Math.max(4.0, Math.min(effect.flowCount, flowPeriod * 2.0))
+      const span = Math.max(4.0, Math.min(flowCount, flowPeriod * 2.0))
       spatialOffset = flowPos * (360.0 / span)
     }
     const hue = (((effTick * effect.hsvSpeed - spatialOffset + effect.phase) % 360) + 360) % 360
@@ -210,18 +254,21 @@ export function evaluateEffect(state: LightingState, timeMs: number): EvaluatedO
     }
   }
 
-  return {
-    color,
-    brightness,
-    pan,
-    tilt,
-    angle: state.angle,
-    length: state.length,
-    beamCount: state.beamCount,
-    fanAngle: state.fanAngle,
-    fanRoll: state.fanRoll,
-    thickness: state.thickness,
-    laserSheet: state.laserSheet,
-    flow: flowing,
-  }
+  out.color = color
+  out.brightness = brightness
+  out.pan = pan
+  out.tilt = tilt
+  out.angle = state.angle
+  out.length = state.length
+  out.beamCount = state.beamCount
+  out.fanAngle = state.fanAngle
+  out.fanRoll = state.fanRoll
+  out.thickness = state.thickness
+  out.laserSheet = state.laserSheet
+  out.flow = flowing
+  return out
+}
+
+export function evaluateEffect(state: LightingState, timeMs: number): EvaluatedOutput {
+  return evaluateEffectInto(state, timeMs, createEvaluatedOutput())
 }

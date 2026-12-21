@@ -454,6 +454,7 @@ export class PyroVfxSystem {
 
   private readonly textures: THREE.Texture[] = []
   private elapsedSec = 0
+  private idleCleared = true
 
   constructor() {
     const fbSmoke = makeFallbackRadialTexture(1.6)
@@ -502,8 +503,12 @@ export class PyroVfxSystem {
     })
     this.confettiMesh = new THREE.Mesh(this.confettiGeo, this.confettiMat)
     this.confettiMesh.frustumCulled = false
+    this.confettiMesh.visible = false
     this.confettiMesh.renderOrder = 15
     this.group.add(this.confettiMesh)
+    this.smokePass.mesh.visible = false
+    this.flamePass.mesh.visible = false
+    this.glowPass.mesh.visible = false
   }
 
   hasActiveVisuals(): boolean {
@@ -519,6 +524,11 @@ export class PyroVfxSystem {
     this.flamePass.geo.instanceCount = 0
     this.glowPass.geo.instanceCount = 0
     this.confettiGeo.instanceCount = 0
+    this.smokePass.mesh.visible = false
+    this.flamePass.mesh.visible = false
+    this.glowPass.mesh.visible = false
+    this.confettiMesh.visible = false
+    this.idleCleared = true
   }
 
   triggerFire(
@@ -654,6 +664,20 @@ export class PyroVfxSystem {
 
   update(dtSec: number) {
     if (dtSec <= 0) return
+    if (this.sequences.length === 0 && this.particles.length === 0 && this.confetti.length === 0) {
+      if (this.idleCleared) return
+      this.smokePass.geo.instanceCount = 0
+      this.flamePass.geo.instanceCount = 0
+      this.glowPass.geo.instanceCount = 0
+      this.confettiGeo.instanceCount = 0
+      this.smokePass.mesh.visible = false
+      this.flamePass.mesh.visible = false
+      this.glowPass.mesh.visible = false
+      this.confettiMesh.visible = false
+      this.idleCleared = true
+      return
+    }
+    this.idleCleared = false
     const clampedDt = Math.min(0.05, dtSec)
     this.elapsedSec += clampedDt
     this.flamePass.mat.uniforms.uTime.value = this.elapsedSec
@@ -1717,13 +1741,19 @@ export class PyroVfxSystem {
       target.params[i4 + 3] = t
     }
 
+    const flushInstancedRange = (attr: THREE.InstancedBufferAttribute, count: number) => {
+      attr.clearUpdateRanges()
+      attr.addUpdateRange(0, count * attr.itemSize)
+      attr.needsUpdate = true
+    }
     const finalize = (pass: BillboardPassMesh, count: number) => {
       pass.geo.instanceCount = count
+      pass.mesh.visible = count > 0
       if (count > 0) {
-        pass.posAttr.needsUpdate = true
-        pass.velAttr.needsUpdate = true
-        pass.colAttr.needsUpdate = true
-        pass.paramsAttr.needsUpdate = true
+        flushInstancedRange(pass.posAttr, count)
+        flushInstancedRange(pass.velAttr, count)
+        flushInstancedRange(pass.colAttr, count)
+        flushInstancedRange(pass.paramsAttr, count)
       }
     }
     finalize(this.smokePass, smokeCount)
@@ -1765,11 +1795,12 @@ export class PyroVfxSystem {
       cCount++
     }
     this.confettiGeo.instanceCount = cCount
+    this.confettiMesh.visible = cCount > 0
     if (cCount > 0) {
-      this.cPosAttr.needsUpdate = true
-      this.cRotAttr.needsUpdate = true
-      this.cColAttr.needsUpdate = true
-      this.cSizeAttr.needsUpdate = true
+      flushInstancedRange(this.cPosAttr, cCount)
+      flushInstancedRange(this.cRotAttr, cCount)
+      flushInstancedRange(this.cColAttr, cCount)
+      flushInstancedRange(this.cSizeAttr, cCount)
     }
   }
 

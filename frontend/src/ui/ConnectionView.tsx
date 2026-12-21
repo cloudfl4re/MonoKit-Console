@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
   Check,
@@ -22,8 +22,8 @@ import {
 } from 'lucide-react'
 import { COPY } from '../copy/strings'
 import { ConsoleAPI, hasBridge, McpAPI, SceneAPI } from '../bridge/mygo'
+import { getSceneStageLabel, sceneMatchesStage } from '../engine/projectStage'
 import { RingToggle } from './RingToggle'
-import { PyroBinder } from './PyroBinder'
 import type {
   AppDirs,
   ConnectionSettings,
@@ -108,7 +108,7 @@ function CopyButton({ label, getText, onError }: {
   )
 }
 
-export function ConnectionView({
+export const ConnectionView = memo(function ConnectionView({
   settings,
   status,
   snapshot,
@@ -284,6 +284,13 @@ export function ConnectionView({
 
   const stages = snapshot?.stages ?? []
   const boundStage = stages.find((s) => s.id === stageId) ?? null
+  const onlineStageById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const st of stages) {
+      if (st.id && st.name) map.set(st.id, st.name)
+    }
+    return map
+  }, [stages])
 
   const handleCreateStage = async () => {
     const name = newStageName.trim()
@@ -595,9 +602,6 @@ export function ConnectionView({
                           </button>
                           {renderDeleteButton('stage', st.id)}
                         </div>
-                        {snapshot?.pyroAvailable && wsConnected && (
-                          <PyroBinder stageId={st.id} players={snapshot.players ?? []} onToast={onToast} />
-                        )}
                       </>
                     )}
                   </div>
@@ -815,14 +819,22 @@ export function ConnectionView({
             </div>
           ) : (
             <div className="mk-conn-queue">
-              {scenes.map((sc, index) => (
+              {scenes.map((sc, index) => {
+                const stageLabel = getSceneStageLabel(sc, onlineStageById)
+                const isCurrentStageScene = Boolean(stageId && sceneMatchesStage(sc, stageId))
+                return (
                 <div
                   key={sc.name}
                   className={`mk-scene-row ${activeSceneName === sc.name ? 'active' : ''}`}
                 >
                   <span className="mk-queue-index tabular">{String(index + 1).padStart(2, '0')}</span>
                   <div className="mk-queue-info">
-                    <div>{sc.name}</div>
+                    <div className="mk-scene-row-head">
+                      <span className="mk-project-row-name">{sc.name}</span>
+                      <span className={`mk-project-tag ${isCurrentStageScene ? 'ok' : ''}`}>
+                        {stageLabel}
+                      </span>
+                    </div>
                     <div className="tabular">
                       {sc.dimension} · {sc.size.x}×{sc.size.y}×{sc.size.z} · {sc.blockCount} 方块 · {sc.fixtureCount} 盏 · {sc.trussCount} 桁架
                     </div>
@@ -840,11 +852,12 @@ export function ConnectionView({
                     {renderDeleteButton('scene', sc.name)}
                   </div>
                 </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </section>
       </div>
     </div>
   )
-}
+})

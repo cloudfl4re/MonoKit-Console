@@ -18,6 +18,23 @@ import { PyroBinder } from './PyroBinder'
 import { PyroConsole, usePyroSelection } from './PyroConsole'
 import { RulerSlider } from './RulerSlider'
 import { ViewportPanel } from './ViewportPanel'
+import { VirtualizedFixtureList } from './VirtualizedFixtureList'
+
+const EMPTY_IDS: string[] = []
+
+type ConsoleSidebarItem =
+  | {
+      type: 'group'
+      name: string
+      members: Fixture[]
+      collapsed: boolean
+      allIn: boolean
+      someIn: boolean
+    }
+  | {
+      type: 'fixture'
+      fixture: Fixture
+    }
 
 interface ConsoleWorkspaceProps {
   active?: boolean
@@ -176,6 +193,16 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
     follow: [],
   })
 
+  const fixtureById = useMemo(() => {
+    const m = new Map<string, Fixture>()
+    const list = snapshot?.fixtures ?? []
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i]
+      m.set(f.id, f)
+    }
+    return m
+  }, [snapshot?.fixtures])
+
   // Synchronize external selection changes (e.g., picking a fixture in 3D)
   useEffect(() => {
     const currentTabSel = tabSelectedRef.current[activeKind] ?? []
@@ -185,14 +212,14 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
       tabSelectedRef.current[activeKind] = []
       return
     }
-    const first = snapshot?.fixtures?.find((f) => f.id === selectedIds[0])
+    const first = fixtureById.get(selectedIds[0])
     if (first && first.kind !== activeKind && tabSelectedRef.current[first.kind] !== undefined) {
       tabSelectedRef.current[first.kind] = selectedIds
       setActiveKind(first.kind)
     } else {
       tabSelectedRef.current[activeKind] = selectedIds
     }
-  }, [selectedIds, activeKind, snapshot?.fixtures])
+  }, [selectedIds, activeKind, fixtureById])
 
   const switchKind = (nextKind: string) => {
     if (nextKind === activeKind) return
@@ -208,7 +235,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
   }, [activeKind, onSelectedIdsChange])
 
   const stages = snapshot?.stages ?? []
-  const effectiveStageId = stageId || stages[0]?.id || ''
+  const effectiveStageId = stageId
   const pyro = usePyroSelection(snapshot, effectiveStageId)
   const connected = status?.wsState === 'connected'
 
@@ -281,13 +308,29 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
     }, 1050)
   }
 
+  const setPyroEnabled = pyro.setEnabled
+  const handleViewportSelectFixture = useCallback(
+    (id: string, additive: boolean) => {
+      setPyroEnabled(false)
+      onSelectFixtureFrom3D(id, additive)
+    },
+    [setPyroEnabled, onSelectFixtureFrom3D],
+  )
+  const handleViewportSelectFixtures = useCallback(
+    (ids: string[], additive: boolean) => {
+      if (ids.length) setPyroEnabled(false)
+      onSelectFixturesFrom3D(ids, additive)
+    },
+    [setPyroEnabled, onSelectFixturesFrom3D],
+  )
+
   const getServerState = (f: Fixture): LightingState => {
     const udp = liveFrameBus.getLatestUdpState(f.id)
     const base = udp && udp.revision >= f.state.revision ? udp : f.state
-    return {
-      ...base,
-      followTarget: base.followTarget ?? f.state.followTarget,
+    if (base.followTarget === undefined && f.state.followTarget !== undefined) {
+      return { ...base, followTarget: f.state.followTarget }
     }
+    return base
   }
 
   const getLiveState = (f: Fixture): LightingState => {
@@ -309,19 +352,17 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
   const optimisticOverrides: Record<string, LightingState> | null = useMemo(() => {
     const now = Date.now()
     if (optimisticRef.current.size === 0) return null
-    const byId = new Map<string, Fixture>()
-    for (const f of snapshot?.fixtures ?? []) byId.set(f.id, f)
     const out: Record<string, LightingState> = {}
     let count = 0
     for (const [id, entry] of optimisticRef.current.entries()) {
       if (now >= entry.expiresAt) continue
-      const fix = byId.get(id)
+      const fix = fixtureById.get(id)
       if (!fix) continue
       out[id] = applyLightingPatch(getServerState(fix), entry.patch)
       count++
     }
     return count > 0 ? out : null
-  }, [optimisticTick, snapshot?.fixtures, liveVersion])
+  }, [optimisticTick, fixtureById, liveVersion])
 
   const stageScenes = useMemo(() => {
     const all = snapshot?.scenes ?? []
@@ -396,7 +437,7 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
     })
   }
 
-  const targetIds = selectedInKind.map((f) => f.id)
+  const targetIds = useMemo(() => selectedInKind.map((f) => f.id), [selectedInKind])
 
   const patchTargets = (patch: Record<string, unknown>, immediate = false) => {
     if (targetIds.length === 0) return
@@ -528,11 +569,81 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
         ? 'FLOW'
         : 'STEADY'
 
-  const renderFixtureRow = (fixture: Fixture) => {
+  const sidebarItems = useMemo<ConsoleSidebarItem[]>(() => {
+    const out: ConsoleSidebarItem[] = []
+    for (let i = 0; i < groupedSidebar.groupNames.length; i++) {
+      const gName = groupedSidebar.groupNames[i]
+      const members = groupedSidebar.groupsMap.get(gName) ?? []
+      const collapsed = !!collapsedGroups[gName]
+      let selectedCount = 0
+      for (let j = 0; j < members.length; j++) {
+        if (selectedIdSet.has(members[j].id)) selectedCount++
+      }
+      const allIn = members.length > 0 && selectedCount === members.length
+      const someIn = selectedCount > 0 && selectedCount < members.length
+      out.push({ type: 'group', name: gName, members, collapsed, allIn, someIn })
+      if (!collapsed) {
+        for (let j = 0; j < members.length; j++) {
+          out.push({ type: 'fixture', fixture: members[j] })
+        }
+      }
+    }
+    for (let i = 0; i < groupedSidebar.ungrouped.length; i++) {
+      out.push({ type: 'fixture', fixture: groupedSidebar.ungrouped[i] })
+    }
+    return out
+  }, [groupedSidebar, collapsedGroups, selectedIdSet])
+
+  const renderSidebarItem = (item: ConsoleSidebarItem) => {
+    if (item.type === 'group') {
+      const { name: gName, members, collapsed, allIn, someIn } = item
+      const toggleGroupSelection = () => {
+        const next = new Set(selectedIds)
+        if (allIn) {
+          for (let i = 0; i < members.length; i++) next.delete(members[i].id)
+        } else {
+          for (let i = 0; i < members.length; i++) next.add(members[i].id)
+        }
+        updateKindSelection(Array.from(next))
+      }
+      return (
+        <div className={`mk-group-header ${allIn ? 'all-selected' : ''}`}>
+          <input
+            ref={(el) => {
+              if (el) el.indeterminate = someIn
+            }}
+            type="checkbox"
+            aria-label={gName}
+            checked={allIn}
+            onChange={toggleGroupSelection}
+          />
+          <button
+            type="button"
+            className="mk-group-toggle"
+            aria-label={collapsed ? '展开分组' : '收起分组'}
+            onClick={() =>
+              setCollapsedGroups((prev) => ({ ...prev, [gName]: !prev[gName] }))
+            }
+          >
+            <ChevronRight size={13} strokeWidth={1.75} className={`mk-chevron ${collapsed ? '' : 'open'}`} />
+          </button>
+          <button
+            type="button"
+            className="mk-group-label"
+            onClick={toggleGroupSelection}
+          >
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {gName}
+            </span>
+            <span className="mk-group-count tabular">{members.length}</span>
+          </button>
+        </div>
+      )
+    }
+    const fixture = item.fixture
     const live = getLiveState(fixture)
     return (
       <FixtureRow
-        key={fixture.id}
         id={fixture.id}
         name={fixture.name}
         enabled={live.enabled}
@@ -561,6 +672,9 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
       style={{ minWidth: 132 }}
     >
       {!pyro.enabled && <option value="">{COPY.console.stageAll}</option>}
+      {pyro.enabled && !effectiveStageId && !pyro.viewingUnbound && (
+        <option value="">{COPY.show.stageUnboundOption}</option>
+      )}
       {stages.map((stage) => (
         <option key={stage.id} value={stage.id}>
           {stage.name} ({pyro.enabled ? stage.pyroDevices ?? 0 : stage.fixtures})
@@ -582,23 +696,18 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
           onReady={onViewportReady}
           sceneDoc={sceneDoc}
           scenes={scenes}
+          boundStageId={connected && effectiveStageId ? effectiveStageId : ''}
           activeSceneName={activeSceneName}
           onSelectScene={onSelectScene}
           snapshot={snapshot}
           showOverrides={null}
           optimisticOverrides={optimisticOverrides}
-          selectedIds={pyro.enabled ? [] : selectedIds}
+          selectedIds={pyro.enabled ? EMPTY_IDS : selectedIds}
           selectedPyroIds={pyro.enabled ? pyro.ids : undefined}
           pyroStageId={pyro.enabled && pyro.viewingUnbound ? UNBOUND_PYRO_STAGE : effectiveStageId}
           onSelectPyro={pyro.selectFromViewport}
-          onSelectFixture={(id, additive) => {
-            pyro.setEnabled(false)
-            onSelectFixtureFrom3D(id, additive)
-          }}
-          onSelectFixtures={(ids, additive) => {
-            if (ids.length) pyro.setEnabled(false)
-            onSelectFixturesFrom3D(ids, additive)
-          }}
+          onSelectFixture={handleViewportSelectFixture}
+          onSelectFixtures={handleViewportSelectFixtures}
           renderMode={renderMode}
           onRenderModeChange={onRenderModeChange}
           status={status}
@@ -827,69 +936,13 @@ export const ConsoleWorkspace = memo(function ConsoleWorkspace({
               </span>
             </div>
 
-            <div className="mk-list-scroll">
-              {groupedSidebar.groupNames.map((gName) => {
-                const members = groupedSidebar.groupsMap.get(gName) ?? []
-                const collapsed = !!collapsedGroups[gName]
-                const selectedCount = members.filter((m) => selectedIdSet.has(m.id)).length
-                const allIn = members.length > 0 && selectedCount === members.length
-                const someIn = selectedCount > 0 && selectedCount < members.length
-                const toggleGroupSelection = () => {
-                  if (allIn) {
-                    const drop = new Set(members.map((m) => m.id))
-                    updateKindSelection(selectedIds.filter((id) => !drop.has(id)))
-                  } else {
-                    const next = [...selectedIds]
-                    for (const m of members) {
-                      if (!next.includes(m.id)) next.push(m.id)
-                    }
-                    updateKindSelection(next)
-                  }
-                }
-                return (
-                  <div key={`grp:${gName}`} className="mk-group-block">
-                    <div className={`mk-group-header ${allIn ? 'all-selected' : ''}`}>
-                      <input
-                        ref={(el) => {
-                          if (el) el.indeterminate = someIn
-                        }}
-                        type="checkbox"
-                        aria-label={gName}
-                        checked={allIn}
-                        onChange={toggleGroupSelection}
-                      />
-                      <button
-                        type="button"
-                        className="mk-group-toggle"
-                        aria-label={collapsed ? '展开分组' : '收起分组'}
-                        onClick={() =>
-                          setCollapsedGroups((prev) => ({ ...prev, [gName]: !prev[gName] }))
-                        }
-                      >
-                        <ChevronRight size={13} strokeWidth={1.75} className={`mk-chevron ${collapsed ? '' : 'open'}`} />
-                      </button>
-                      <button
-                        type="button"
-                        className="mk-group-label"
-                        onClick={toggleGroupSelection}
-                      >
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {gName}
-                        </span>
-                        <span className="mk-group-count tabular">{members.length}</span>
-                      </button>
-                    </div>
-                    <div className={`mk-accordion ${collapsed ? 'collapsed' : ''}`}>
-                      <div className="mk-accordion-inner">
-                        {members.map(renderFixtureRow)}
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
-
-              {groupedSidebar.ungrouped.map(renderFixtureRow)}
-            </div>
+            <VirtualizedFixtureList
+              className="mk-list-scroll"
+              items={sidebarItems}
+              rowHeight={36}
+              getKey={(item) => (item.type === 'group' ? `grp:${item.name}` : item.fixture.id)}
+              renderItem={renderSidebarItem}
+            />
           </div>
 
           {/* Right Control Deck (1:1 MC Console Layout) */}

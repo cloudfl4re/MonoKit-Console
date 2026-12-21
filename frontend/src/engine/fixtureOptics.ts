@@ -85,18 +85,30 @@ export function beamDirection(facing: string, pan: number, tilt: number, out = n
   return out
 }
 
-export function computeArticulation(
+export interface ArticulationAngles {
+  pan: number
+  tilt: number
+}
+
+const SCRATCH_ART: ArticulationAngles = { pan: 0, tilt: 0 }
+
+export function computeArticulationInto(
   mount: string,
   pan: number,
   tilt: number,
   neutralTilt: number,
-): [number, number] {
+  out: ArticulationAngles,
+): void {
   if (mount === 'ceiling') {
-    return [-pan, neutralTilt - tilt]
+    out.pan = -pan
+    out.tilt = neutralTilt - tilt
+    return
   }
   if (mount === 'wall') {
     if (Math.abs(pan) < 1e-4 && Math.abs(tilt) < 1e-4) {
-      return [0, 0]
+      out.pan = 0
+      out.tilt = 0
+      return
     }
     const pr = pan * DEG2RAD
     const tr = tilt * DEG2RAD
@@ -104,14 +116,31 @@ export function computeArticulation(
     const dy = Math.sin(tr)
     const dz = -Math.cos(pr) * Math.cos(tr)
     if (Math.abs(dy) < 1e-4) {
-      return [-90, Math.atan2(dx, -dz) * RAD2DEG]
+      out.pan = -90
+      out.tilt = Math.atan2(dx, -dz) * RAD2DEG
+      return
     }
     if (Math.abs(dx) < 1e-4) {
-      return [0, Math.atan2(dy, -dz) * RAD2DEG]
+      out.pan = 0
+      out.tilt = Math.atan2(dy, -dz) * RAD2DEG
+      return
     }
-    return [Math.atan2(-dx, dy) * RAD2DEG, Math.acos(clamp(-dz, -1, 1)) * RAD2DEG]
+    out.pan = Math.atan2(-dx, dy) * RAD2DEG
+    out.tilt = Math.acos(clamp(-dz, -1, 1)) * RAD2DEG
+    return
   }
-  return [pan, neutralTilt + tilt]
+  out.pan = pan
+  out.tilt = neutralTilt + tilt
+}
+
+export function computeArticulation(
+  mount: string,
+  pan: number,
+  tilt: number,
+  neutralTilt: number,
+): [number, number] {
+  computeArticulationInto(mount, pan, tilt, neutralTilt, SCRATCH_ART)
+  return [SCRATCH_ART.pan, SCRATCH_ART.tilt]
 }
 
 export function computeEmitterWorldOrigin(
@@ -159,7 +188,9 @@ export function computeEmitterWorldOrigin(
       fz = lz
     }
   } else {
-    const [artPan, artTilt] = computeArticulation(mount, state.pan, state.tilt, optics.neutralTilt)
+    computeArticulationInto(mount, state.pan, state.tilt, optics.neutralTilt, SCRATCH_ART)
+    const artPan = SCRATCH_ART.pan
+    const artTilt = SCRATCH_ART.tilt
     const tiltRad = artTilt * DEG2RAD
     const lx = source[0]
     const ly = (source[1] - pivot[1]) * Math.cos(tiltRad) - (source[2] - pivot[2]) * Math.sin(tiltRad) + pivot[1]

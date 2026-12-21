@@ -249,6 +249,7 @@ export interface UdpFramePayload {
   serverTimeMs: number
   connected: boolean
   updates: Record<string, LightingState>
+  reset?: boolean
 }
 
 export interface CommandResult {
@@ -349,6 +350,8 @@ export interface ExportedSceneSummary {
   blockCount: number
   trussCount: number
   fixtureCount: number
+  stageIds?: string[]
+  stageNames?: Record<string, string>
 }
 
 export interface CuePatch {

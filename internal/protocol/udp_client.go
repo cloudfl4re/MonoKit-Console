@@ -32,10 +32,12 @@ type UdpClient struct {
 	outgoing         int64
 	states           map[string]LightingState
 	stateIsExt       map[string]bool
-	dirty            bool
+	dirtyIDs         map[string]struct{}
 	lastStatusEmitMs int64
 	prevActive       bool
 	prevExt          bool
+	prevRtt          int64
+	prevSyncClock    bool
 	flushCh          chan struct{}
 	stopCh           chan struct{}
 }
@@ -81,6 +83,7 @@ func NewUdpClient(session UdpSessionPayload, fallbackHost string, onFrame func(U
 		outgoing:   outgoing,
 		states:     make(map[string]LightingState),
 		stateIsExt: make(map[string]bool),
+		dirtyIDs:   make(map[string]struct{}),
 		flushCh:    make(chan struct{}, 1),
 		stopCh:     make(chan struct{}),
 	}
@@ -112,6 +115,33 @@ func (c *UdpClient) ServerTimeMs() float64 {
 	off := c.clockOffsetMs
 	c.mu.RUnlock()
 	return SmoothNowMs() + off
+}
+
+func (c *UdpClient) UdpStats() (extended bool, rttMs int64, lastSeenMs int64, serverTimeMs int64) {
+	c.mu.RLock()
+	extended = c.extended
+	rttMs = c.rttMs
+	lastSeenMs = c.lastSeenMs
+	off := c.clockOffsetMs
+	c.mu.RUnlock()
+	serverTimeMs = int64(SmoothNowMs() + off)
+	return
+}
+
+func (c *UdpClient) Snapshot() UdpFramePayload {
+	c.mu.RLock()
+	copied := make(map[string]LightingState, len(c.states))
+	for k, v := range c.states {
+		copied[k] = v
+	}
+	connected := c.lastSeenMs > 0 && time.Now().UnixMilli()-c.lastSeenMs <= 3000
+	serverTime := SmoothNowMs() + c.clockOffsetMs
+	c.mu.RUnlock()
+	return UdpFramePayload{
+		ServerTimeMs: serverTime,
+		Connected:    connected,
+		Updates:      copied,
+	}
 }
 
 func (c *UdpClient) Close() {
@@ -226,16 +256,7 @@ func (c *UdpClient) recvLoop() {
 			updates := DecodeUdpStates(pkt.Payload)
 			if len(updates) > 0 {
 				c.lastSeenMs = receivedMs
-				for _, u := range updates {
-					prev, exists := c.states[u.ID]
-					prevExt := c.stateIsExt[u.ID]
-					if !exists || u.State.Revision > prev.Revision || (u.State.Revision == prev.Revision && (isExt || !prevExt)) {
-						c.states[u.ID] = u.State
-						c.stateIsExt[u.ID] = isExt
-						c.dirty = true
-					}
-				}
-				if c.dirty {
+				if c.applyDecodedStatesLocked(updates, isExt) {
 					select {
 					case c.flushCh <- struct{}{}:
 					default:
@@ -247,10 +268,20 @@ func (c *UdpClient) recvLoop() {
 		rtt := c.rttMs
 		lastSeen := c.lastSeenMs
 		active := lastSeen > 0
-		emitStatus := active && (pkt.Type == UdpTypeAck || active != c.prevActive || ext != c.prevExt || receivedMs-c.lastStatusEmitMs >= 500)
+		rttDelta := rtt - c.prevRtt
+		if rttDelta < 0 {
+			rttDelta = -rttDelta
+		}
+		syncClock := c.syncClock
+		emitStatus := active && (active != c.prevActive ||
+			ext != c.prevExt ||
+			(syncClock && !c.prevSyncClock) ||
+			(pkt.Type == UdpTypeAck && rttDelta >= 3 && receivedMs-c.lastStatusEmitMs >= 3000))
 		if emitStatus {
 			c.prevActive = active
 			c.prevExt = ext
+			c.prevRtt = rtt
+			c.prevSyncClock = syncClock
 			c.lastStatusEmitMs = receivedMs
 		}
 		c.mu.Unlock()
@@ -261,6 +292,35 @@ func (c *UdpClient) recvLoop() {
 	}
 }
 
+func (c *UdpClient) applyDecodedStatesLocked(updates []UdpStateUpdate, isExt bool) bool {
+	dirtied := false
+	for _, u := range updates {
+		prev, exists := c.states[u.ID]
+		prevExt := c.stateIsExt[u.ID]
+		if !exists || u.State.Revision > prev.Revision || (u.State.Revision == prev.Revision && ((isExt && !prevExt) || (isExt == prevExt && u.State != prev))) {
+			c.states[u.ID] = u.State
+			c.stateIsExt[u.ID] = isExt
+			c.dirtyIDs[u.ID] = struct{}{}
+			dirtied = true
+		}
+	}
+	return dirtied
+}
+
+func (c *UdpClient) drainDirtyLocked() map[string]LightingState {
+	if len(c.dirtyIDs) == 0 {
+		return nil
+	}
+	copied := make(map[string]LightingState, len(c.dirtyIDs))
+	for id := range c.dirtyIDs {
+		if st, ok := c.states[id]; ok {
+			copied[id] = st
+		}
+	}
+	clear(c.dirtyIDs)
+	return copied
+}
+
 func (c *UdpClient) flushLoop() {
 	const minInterval = 16 * time.Millisecond
 	var lastEmit time.Time
@@ -269,14 +329,10 @@ func (c *UdpClient) flushLoop() {
 
 	emitIfDirty := func() {
 		c.mu.Lock()
-		if !c.dirty {
+		copied := c.drainDirtyLocked()
+		if len(copied) == 0 {
 			c.mu.Unlock()
 			return
-		}
-		c.dirty = false
-		copied := make(map[string]LightingState, len(c.states))
-		for k, v := range c.states {
-			copied[k] = v
 		}
 		connected := c.lastSeenMs > 0 && time.Now().UnixMilli()-c.lastSeenMs <= 3000
 		serverTime := SmoothNowMs() + c.clockOffsetMs

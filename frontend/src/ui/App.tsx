@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Film, PlugZap, Sliders, Upload } from 'lucide-react'
 import { COPY } from '../copy/strings'
 import {
@@ -11,6 +11,7 @@ import {
   WindowAPI,
 } from '../bridge/mygo'
 import { liveFrameBus } from '../engine/liveFrameBus'
+import { sceneMatchesStage } from '../engine/projectStage'
 import type { CameraPreset, RenderMode } from '../engine/stageRenderer'
 import type {
   ConnectionSettings,
@@ -114,12 +115,32 @@ export function App() {
   const [status, setStatus] = useState<ConnectionStatus | null>(null)
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [scenes, setScenes] = useState<ExportedSceneSummary[]>([])
+  const [scenesLoaded, setScenesLoaded] = useState(() => !hasBridge())
   const [activeSceneName, setActiveSceneName] = useState('')
+  const activeSceneNameRef = useRef(activeSceneName)
+  activeSceneNameRef.current = activeSceneName
   const [sceneDoc, setSceneDoc] = useState<SceneDocument | null>(null)
+  const lastSceneByStageRef = useRef<Map<string, string>>(new Map())
+  const sceneLoadSeqRef = useRef(0)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const selectedIdsRef = useRef(selectedIds)
+  selectedIdsRef.current = selectedIds
   const [previewPyroIds, setPreviewPyroIds] = useState<string[]>([])
   const [stageId, setStageId] = useState('')
+  const [settingsLoaded, setSettingsLoaded] = useState(() => !hasBridge())
+  const stageIdRef = useRef(stageId)
+  stageIdRef.current = stageId
+  const sceneDocRef = useRef(sceneDoc)
+  sceneDocRef.current = sceneDoc
+  const statusRef = useRef(status)
+  statusRef.current = status
+  const snapshotRef = useRef(snapshot)
+  snapshotRef.current = snapshot
+  const autoBoundSessionRef = useRef('')
+  const wsSessionRef = useRef('')
   const [renderMode, setRenderMode] = useState<RenderMode>('vanilla')
+  const renderModeRef = useRef(renderMode)
+  renderModeRef.current = renderMode
   const [playback, setPlayback] = useState<PlaybackState | null>(null)
   const [cameraSignal, setCameraSignal] = useState<{ preset: CameraPreset; seq: number } | undefined>(
     undefined,
@@ -152,6 +173,8 @@ export function App() {
   const skelLeaveTimerRef = useRef<number | undefined>(undefined)
   const readyTabsRef = useRef(readyTabs)
   readyTabsRef.current = readyTabs
+  const mountedTabsRef = useRef(mountedTabs)
+  mountedTabsRef.current = mountedTabs
   const tabRef = useRef<MainTab>(tab)
   tabRef.current = tab
   const fileDragDepthRef = useRef(0)
@@ -193,6 +216,34 @@ export function App() {
     [finishProgress],
   )
 
+  const applyStatus = useCallback((next: ConnectionStatus) => {
+    setStatus((prev) =>
+      prev &&
+      prev.wsState === next.wsState &&
+      prev.wsError === next.wsError &&
+      prev.sessionId === next.sessionId &&
+      prev.udpState === next.udpState &&
+      prev.udpEndpoint === next.udpEndpoint &&
+      prev.udpExtended === next.udpExtended &&
+      prev.udpRttMs === next.udpRttMs
+        ? prev
+        : next,
+    )
+  }, [])
+
+  useEffect(() => {
+    if (status?.wsState !== 'connected') {
+      liveFrameBus.clearUdp()
+      wsSessionRef.current = ''
+      return
+    }
+    const nextSession = status.sessionId || ''
+    if (nextSession && wsSessionRef.current && wsSessionRef.current !== nextSession) {
+      liveFrameBus.clearUdp()
+    }
+    wsSessionRef.current = nextSession
+  }, [status?.wsState, status?.sessionId])
+
   const switchTab = useCallback(
     (next: MainTab) => {
       setTab((cur) => {
@@ -203,12 +254,16 @@ export function App() {
         return next
       })
       setLeavingSkeletonTab(null)
-      if (!mountedTabs[next]) {
+      if (!mountedTabsRef.current[next]) {
         startProgress()
       }
     },
-    [mountedTabs, startProgress],
+    [startProgress],
   )
+
+  const handleConsoleViewportReady = useCallback(() => markTabReady('console'), [markTabReady])
+  const handleShowViewportReady = useCallback(() => markTabReady('show'), [markTabReady])
+  const handleOpenConnection = useCallback(() => switchTab('connection'), [switchTab])
 
   useEffect(() => {
     if (mountedTabs[tab]) return
@@ -293,6 +348,7 @@ export function App() {
 
   const loadSceneByName = useCallback(
     async (name: string) => {
+      const seq = ++sceneLoadSeqRef.current
       setActiveSceneName(name)
       if (!name) {
         setSceneDoc(null)
@@ -301,30 +357,54 @@ export function App() {
       startProgress()
       try {
         const doc = await SceneAPI.loadScene(name)
+        if (seq !== sceneLoadSeqRef.current) return
         setSceneDoc(doc)
         if (doc.dimension) {
-          void ConsoleAPI.updateUdpScope(stageId, doc.dimension)
+          void ConsoleAPI.updateUdpScope(stageIdRef.current, doc.dimension)
         }
       } catch (err) {
+        if (seq !== sceneLoadSeqRef.current) return
         pushToast(err instanceof Error ? err.message : '载入场馆失败')
       } finally {
         finishProgress()
       }
     },
-    [stageId, pushToast, startProgress, finishProgress],
+    [pushToast, startProgress, finishProgress],
+  )
+
+  const handleSelectScene = useCallback(
+    (name: string) => {
+      const curStage = stageIdRef.current
+      const connectedNow = statusRef.current?.wsState === 'connected'
+      if (connectedNow && curStage && name) {
+        lastSceneByStageRef.current.set(curStage, name)
+      }
+      void loadSceneByName(name)
+    },
+    [loadSceneByName],
   )
 
   const refreshScenes = useCallback(async () => {
     try {
-      const list = await SceneAPI.listScenes()
-      setScenes(list ?? [])
-      if (list && list.length > 0 && !activeSceneName) {
+      const list = (await SceneAPI.listScenes()) ?? []
+      setScenes(list)
+      setScenesLoaded(true)
+      const curStage = stageIdRef.current
+      const connectedNow = statusRef.current?.wsState === 'connected'
+      const hasBoundStage = Boolean(
+        connectedNow && curStage && snapshotRef.current?.stages?.some((s) => s.id === curStage),
+      )
+      if (hasBoundStage) return
+      const curScene = activeSceneNameRef.current
+      if (curScene && !list.some((s) => s.name === curScene)) {
+        void loadSceneByName(list[0]?.name ?? '')
+      } else if (!curScene && list.length > 0) {
         void loadSceneByName(list[0].name)
       }
     } catch {
-      // Ignore offline mode
+      setScenesLoaded(true)
     }
-  }, [activeSceneName, loadSceneByName])
+  }, [loadSceneByName])
 
   handleDroppedFilesRef.current = (paths: string[]) => {
     if (isStandalonePreview || importingDropRef.current || !Array.isArray(paths) || paths.length === 0) {
@@ -345,7 +425,6 @@ export function App() {
         if (!imported) return
         setImportedProjectSignal((prev) => ({ project: imported, seq: (prev?.seq ?? 0) + 1 }))
         switchTab('show')
-        pushToast(`已导入演出：${imported.name}`)
       })
       .catch((err) => {
         pushToast(err instanceof Error ? err.message : '导入演出失败')
@@ -457,11 +536,28 @@ export function App() {
       })
     }
 
-    void ConsoleAPI.getSettings().then(setSettings).catch(() => {})
-    void ConsoleAPI.getStatus().then(setStatus).catch(() => {})
+    void ConsoleAPI.getSettings()
+      .then((loaded) => {
+        setSettings(loaded)
+        if (!isStandalonePreview && loaded?.stageId) {
+          setStageId((cur) => (cur ? cur : loaded.stageId))
+        }
+        setSettingsLoaded(true)
+      })
+      .catch(() => {
+        setSettingsLoaded(true)
+      })
+    void ConsoleAPI.getStatus().then(applyStatus).catch(() => {})
     void ConsoleAPI.getSnapshot()
       .then((snap) => {
         if (snap) receiveSnapshot(snap)
+      })
+      .catch(() => {})
+    void ConsoleAPI.getUdpSnapshot()
+      .then((udpSnap) => {
+        if (udpSnap && udpSnap.updates && Object.keys(udpSnap.updates).length > 0) {
+          liveFrameBus.publishUdpFrame(udpSnap)
+        }
       })
       .catch(() => {})
     void ShowAPI.getPlayback().then(setPlayback).catch(() => {})
@@ -481,13 +577,39 @@ export function App() {
     }
 
     const offs = [
-      AppEvents.onStatus(setStatus),
+      AppEvents.onStatus(applyStatus),
       AppEvents.onSnapshot(receiveSnapshot),
       AppEvents.onUdpFrame((f) => liveFrameBus.publishUdpFrame(f)),
-      AppEvents.onScenesUpdated((list) => setScenes(list ?? [])),
+      AppEvents.onScenesUpdated((list) => {
+        setScenes(list ?? [])
+        setScenesLoaded(true)
+      }),
       AppEvents.onSceneNotice((newest) => {
-        pushToast(`已自动载入新场馆：${newest}`)
-        void loadSceneByName(newest)
+        void SceneAPI.listScenes()
+          .then((list) => {
+            const nextList = list ?? []
+            setScenes(nextList)
+            setScenesLoaded(true)
+            const curStage = stageIdRef.current
+            const connectedNow = statusRef.current?.wsState === 'connected'
+            const hasBoundStage = Boolean(
+              connectedNow && curStage && snapshotRef.current?.stages?.some((s) => s.id === curStage),
+            )
+            const found = nextList.find((s) => s.name === newest)
+            if (hasBoundStage && found && !sceneMatchesStage(found, curStage)) {
+              pushToast(`检测到其他舞台的新场馆：${newest}（切换到对应舞台后将自动载入）`)
+              return
+            }
+            if (hasBoundStage) {
+              lastSceneByStageRef.current.set(curStage, newest)
+            }
+            pushToast(`已自动载入新场馆：${newest}`)
+            void loadSceneByName(newest)
+          })
+          .catch(() => {
+            pushToast(`已自动载入新场馆：${newest}`)
+            void loadSceneByName(newest)
+          })
       }),
       AppEvents.onShowPlayback((next) => {
         liveFrameBus.publishShowTime(next.timeMs, next.playing)
@@ -525,7 +647,7 @@ export function App() {
       AppEvents.onPreviewSync((sync) => {
         if (isStandalonePreview) {
           if (sync.source === 'preview') return
-          if (sync.activeScene) {
+          if (sync.activeScene !== undefined) {
             setActiveSceneName((cur) => {
               if (cur !== sync.activeScene) void loadSceneByName(sync.activeScene)
               return sync.activeScene
@@ -711,6 +833,93 @@ export function App() {
     [isStandalonePreview, activeSceneName, stageId, renderMode],
   )
 
+  const changeStage = useCallback((nextStage: string, userInitiated = true) => {
+    if (userInitiated && statusRef.current?.sessionId) {
+      autoBoundSessionRef.current = statusRef.current.sessionId
+    }
+    setStageId(nextStage)
+    setSettings((prev) => (prev.stageId === nextStage ? prev : { ...prev, stageId: nextStage }))
+    if (hasBridge()) void ConsoleAPI.updateUdpScope(nextStage, sceneDocRef.current?.dimension ?? '')
+  }, [])
+
+  const wsConnected = status?.wsState === 'connected'
+  const wsSessionId = status?.sessionId || ''
+  const activeBoundStageId =
+    wsConnected && snapshot && stageId && snapshot.stages.some((s) => s.id === stageId) ? stageId : ''
+
+  useEffect(() => {
+    if (isStandalonePreview || !settingsLoaded || !wsConnected || !snapshot) return
+    const stages = snapshot.stages ?? []
+    const validStage = stageId !== '' && stages.some((s) => s.id === stageId)
+    if (validStage) {
+      if (wsSessionId) autoBoundSessionRef.current = wsSessionId
+      return
+    }
+    if (stageId !== '') {
+      const fallback = stages.length === 1 ? stages[0].id : ''
+      if (wsSessionId && stages.length > 0) autoBoundSessionRef.current = wsSessionId
+      changeStage(fallback, false)
+      return
+    }
+    if (stages.length === 0) return
+    if (wsSessionId && autoBoundSessionRef.current === wsSessionId) return
+    if (wsSessionId) autoBoundSessionRef.current = wsSessionId
+    if (stages.length === 1) {
+      changeStage(stages[0].id, false)
+    }
+  }, [isStandalonePreview, settingsLoaded, wsConnected, wsSessionId, snapshot, stageId, changeStage])
+
+  useEffect(() => {
+    if (isStandalonePreview || !activeBoundStageId || !scenesLoaded) return
+    const matching = scenes.filter((sc) => sceneMatchesStage(sc, activeBoundStageId))
+    if (matching.length === 0) {
+      if (activeSceneName !== '' || sceneDocRef.current !== null) {
+        void loadSceneByName('')
+      }
+      return
+    }
+    if (activeSceneName && matching.some((sc) => sc.name === activeSceneName)) {
+      lastSceneByStageRef.current.set(activeBoundStageId, activeSceneName)
+      return
+    }
+    const remembered = lastSceneByStageRef.current.get(activeBoundStageId)
+    const nextName =
+      remembered && matching.some((sc) => sc.name === remembered)
+        ? remembered
+        : matching[0].name
+    void loadSceneByName(nextName)
+  }, [isStandalonePreview, activeBoundStageId, scenes, scenesLoaded, activeSceneName, loadSceneByName])
+
+  const handleLoadSceneFromConnection = useCallback(
+    (name: string) => {
+      const targetScene = scenes.find((sc) => sc.name === name)
+      if (wsConnected && snapshot) {
+        const matchedStageId = targetScene?.stageIds?.find((sid) =>
+          snapshot.stages.some((st) => st.id === sid),
+        )
+        if (matchedStageId) {
+          lastSceneByStageRef.current.set(matchedStageId, name)
+          if (matchedStageId !== stageId) {
+            changeStage(matchedStageId)
+            const stName = snapshot.stages.find((st) => st.id === matchedStageId)?.name
+            pushToast(`已载入场馆并切换到舞台「${stName || matchedStageId}」`)
+          } else {
+            void loadSceneByName(name)
+          }
+          switchTab('console')
+          return
+        }
+        if (activeBoundStageId) {
+          pushToast('该场馆属于其他服务器或旧舞台，解绑舞台或离线时可载入预览')
+          return
+        }
+      }
+      void loadSceneByName(name)
+      switchTab('console')
+    },
+    [scenes, wsConnected, snapshot, stageId, activeBoundStageId, changeStage, loadSceneByName, pushToast, switchTab],
+  )
+
   if (isStandalonePreview) {
     return (
       <div className="mk-shell">
@@ -719,8 +928,9 @@ export function App() {
           useShowBus={!!playback?.playing}
           sceneDoc={sceneDoc}
           scenes={scenes}
+          boundStageId={activeBoundStageId}
           activeSceneName={activeSceneName}
-          onSelectScene={loadSceneByName}
+          onSelectScene={handleSelectScene}
           snapshot={snapshot}
           pyroStageId={stageId}
           selectedPyroIds={previewPyroIds}
@@ -738,22 +948,24 @@ export function App() {
     )
   }
 
-  const detachPreview = hasBridge() ? () => void WindowAPI.openPreviewWindow() : undefined
-  const syncCameraPreset = (cameraPreset: CameraPreset) => {
+  const detachPreview = useMemo(
+    () => (hasBridge() ? () => { void WindowAPI.openPreviewWindow() } : undefined),
+    [],
+  )
+  const syncCameraPreset = useCallback((cameraPreset: CameraPreset) => {
     if (!hasBridge()) return
     void WindowAPI.syncPreview({
       source: 'main',
-      activeScene: activeSceneName,
-      selectedIds,
-      stageId,
-      renderMode,
+      activeScene: activeSceneNameRef.current,
+      selectedIds: selectedIdsRef.current,
+      stageId: stageIdRef.current,
+      renderMode: renderModeRef.current,
       cameraPreset,
     })
-  }
-  const changeStage = (nextStage: string) => {
-    setStageId(nextStage)
-    if (hasBridge()) void ConsoleAPI.updateUdpScope(nextStage, sceneDoc?.dimension ?? '')
-  }
+  }, [])
+  const handleRefreshScenes = useCallback(() => {
+    void refreshScenes()
+  }, [refreshScenes])
 
   const wsBadgeClass =
     status?.wsState === 'connected'
@@ -866,13 +1078,13 @@ export function App() {
           >
             <ConsoleWorkspace
               active={tab === 'console'}
-              onViewportReady={() => markTabReady('console')}
+              onViewportReady={handleConsoleViewportReady}
               snapshot={snapshot}
               status={status}
               scenes={scenes}
               sceneDoc={sceneDoc}
               activeSceneName={activeSceneName}
-              onSelectScene={loadSceneByName}
+              onSelectScene={handleSelectScene}
               selectedIds={selectedIds}
               onSelectedIdsChange={setSelectedIds}
               onSelectFixtureFrom3D={handleSelectFixtureFrom3D}
@@ -901,18 +1113,20 @@ export function App() {
           >
             <ShowWorkspace
               active={tab === 'show'}
-              onViewportReady={() => markTabReady('show')}
+              onViewportReady={handleShowViewportReady}
               snapshot={snapshot}
               status={status}
               scenes={scenes}
               sceneDoc={sceneDoc}
               activeSceneName={activeSceneName}
-              onSelectScene={loadSceneByName}
+              onSelectScene={handleSelectScene}
               selectedIds={selectedIds}
               onSelectedIdsChange={setSelectedIds}
               onSelectFixtureFrom3D={handleSelectFixtureFrom3D}
               onSelectFixturesFrom3D={handleSelectFixturesFrom3D}
               stageId={stageId}
+              onStageIdChange={changeStage}
+              onOpenConnection={handleOpenConnection}
               renderMode={renderMode}
               onRenderModeChange={setRenderMode}
               playback={playback}
@@ -948,11 +1162,8 @@ export function App() {
               mcpSettings={mcpSettings}
               mcpStatus={mcpStatus}
               onMcpSettingsChange={setMcpSettings}
-              onLoadScene={(name) => {
-                void loadSceneByName(name)
-                switchTab('console')
-              }}
-              onRefreshScenes={() => void refreshScenes()}
+              onLoadScene={handleLoadSceneFromConnection}
+              onRefreshScenes={handleRefreshScenes}
               onToast={pushToast}
             />
           </div>
